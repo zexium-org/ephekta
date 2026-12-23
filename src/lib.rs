@@ -10,11 +10,13 @@
 //! sRGB/PQ/HLG output. See [`reference`] for the CPU mirror of the math.
 
 mod color;
+pub mod geometry;
 mod graph;
 pub mod import;
 pub mod reference;
 
 pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
+pub use geometry::{Instance, Shape};
 pub use graph::{Graph, Pass};
 pub use import::{ImportedFrame, ImportedTexture};
 pub use ngpu;
@@ -45,6 +47,8 @@ pub enum Error {
     MissingBindlessId(&'static str),
     /// Non-finite or non-positive transform / opacity value.
     InvalidLayer(&'static str),
+    /// Invalid instance parameters.
+    InvalidInstance,
 }
 
 impl fmt::Display for Error {
@@ -54,6 +58,7 @@ impl fmt::Display for Error {
             Self::InvalidSize(size) => write!(f, "invalid frame size {size:?}"),
             Self::MissingBindlessId(label) => write!(f, "no bindless id for {label}"),
             Self::InvalidLayer(what) => write!(f, "invalid layer: {what}"),
+            Self::InvalidInstance => write!(f, "invalid instance parameters"),
         }
     }
 }
@@ -176,6 +181,17 @@ pub struct Ephekta {
     composite: ComputePipeline,
     output: ComputePipeline,
     readback: ComputePipeline,
+    geom_cull: ComputePipeline,
+    geom_bin_count: ComputePipeline,
+    geom_scan: ComputePipeline,
+    geom_bin_fill: ComputePipeline,
+    geom_raster: ComputePipeline,
+    geom_resolve: ComputePipeline,
+}
+
+fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
+    let source = format!("{}{}", include_str!("shader/geom_common.slang"), entry);
+    pipeline(device, label, &source)
 }
 
 fn pipeline(device: &Device, label: &str, source: &str) -> Result<ComputePipeline> {
@@ -222,6 +238,36 @@ impl Ephekta {
                 "ephekta-readback",
                 include_str!("shader/readback.slang"),
             )?,
+            geom_cull: geom_pipeline(
+                device,
+                "ephekta-geom-cull",
+                include_str!("shader/geom_cull.slang"),
+            )?,
+            geom_bin_count: geom_pipeline(
+                device,
+                "ephekta-geom-bin-count",
+                include_str!("shader/geom_bin_count.slang"),
+            )?,
+            geom_scan: geom_pipeline(
+                device,
+                "ephekta-geom-scan",
+                include_str!("shader/geom_scan.slang"),
+            )?,
+            geom_bin_fill: geom_pipeline(
+                device,
+                "ephekta-geom-bin-fill",
+                include_str!("shader/geom_bin_fill.slang"),
+            )?,
+            geom_raster: geom_pipeline(
+                device,
+                "ephekta-geom-raster",
+                include_str!("shader/geom_raster.slang"),
+            )?,
+            geom_resolve: pipeline(
+                device,
+                "ephekta-geom-resolve",
+                include_str!("shader/geom_resolve.slang"),
+            )?,
         })
     }
 
@@ -241,6 +287,7 @@ impl Ephekta {
             desc,
             graph,
             layers: Vec::new(),
+            batches: Vec::new(),
         })
     }
 }
@@ -251,6 +298,7 @@ pub struct Frame<'a> {
     desc: FrameDesc,
     graph: Graph,
     layers: Vec<LayerRecord>,
+    batches: Vec<geometry::InstanceBatch>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -380,6 +428,27 @@ impl Frame<'_> {
         )
     }
 
+    /// Record instanced SDF shapes/glyphs (GPU culled, tile binned,
+    /// weighted-blended OIT). Drawn after layers, before output.
+    ///
+    /// # Errors
+    ///
+    /// Invalid instance parameters, or glyphs without an atlas.
+    pub fn instances(&mut self, instances: &[Instance], atlas: Option<&Texture>) -> Result<()> {
+        for instance in instances {
+            instance.validate()?;
+            if instance.shape == Shape::Glyph && atlas.is_none() {
+                return Err(Error::InvalidInstance);
+            }
+        }
+        self.batches.push(geometry::InstanceBatch {
+            instances: instances.to_vec(),
+            atlas: atlas.cloned(),
+        });
+        self.graph.push(Pass::Geometry);
+        Ok(())
+    }
+
     #[must_use]
     pub const fn layer_count(&self) -> usize {
         self.layers.len()
@@ -441,6 +510,183 @@ impl Frame<'_> {
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
         Ok(out)
+    }
+
+    fn storage_buffer(
+        &self,
+        label: &'static str,
+        bytes: u64,
+        stride: u32,
+    ) -> Result<ngpu::api::Buffer> {
+        Ok(self.fx.device.create_buffer(&BufferDesc {
+            label: Some(label),
+            size: bytes.max(16),
+            kind: BufferKind::Scattered,
+            element_stride: Some(stride),
+            flags: BufferFlags::COPY_SRC,
+        })?)
+    }
+
+    fn buffer_id(
+        buffer: &ngpu::api::Buffer,
+        access: ResourceAccess,
+        label: &'static str,
+    ) -> Result<ngpu::api::BindlessId> {
+        buffer
+            .bindless_id(access)
+            .ok_or(Error::MissingBindlessId(label))
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn encode_geometry(
+        &self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: &PooledTexture,
+        batch: &geometry::InstanceBatch,
+    ) -> Result<()> {
+        let [w, h] = self.desc.size;
+        let count = u32::try_from(batch.instances.len()).map_err(|_| Error::InvalidInstance)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let tiles_x = w / 16 + 1;
+        let tiles_y = h / 16 + 1;
+        let tiles = tiles_x * tiles_y;
+        let capacity = (u64::from(count) * 64).min(16 * 1024 * 1024);
+        let capacity_u32 = u32::try_from(capacity).unwrap_or(u32::MAX);
+
+        let instances = self.storage_buffer("ephekta-instances", u64::from(count) * 80, 16)?;
+        let mut packed = Vec::with_capacity(batch.instances.len() * 80);
+        for instance in &batch.instances {
+            for lane in instance.pack() {
+                for value in lane {
+                    packed.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        self.fx.queue.write_buffer(&instances, 0, &packed)?;
+        let visible = self.storage_buffer("ephekta-visible", u64::from(count) * 4, 4)?;
+        let counter = self.storage_buffer("ephekta-counter", 4, 4)?;
+        let tile_count = self.storage_buffer("ephekta-tile-count", u64::from(tiles) * 4, 4)?;
+        let tile_start = self.storage_buffer("ephekta-tile-start", u64::from(tiles) * 4, 4)?;
+        let tile_list = self.storage_buffer("ephekta-tile-list", capacity * 4, 4)?;
+        let accum = self.acquire("ephekta-oit-accum")?;
+        let reveal = self.acquire("ephekta-oit-reveal")?;
+
+        let inst_id = Self::buffer_id(&instances, ResourceAccess::Read, "instances")?;
+        let vis_id = Self::buffer_id(&visible, ResourceAccess::ReadWrite, "visible")?;
+        let counter_id = Self::buffer_id(&counter, ResourceAccess::ReadWrite, "counter")?;
+        let count_id = Self::buffer_id(&tile_count, ResourceAccess::ReadWrite, "tile count")?;
+        let start_id = Self::buffer_id(&tile_start, ResourceAccess::ReadWrite, "tile start")?;
+        let list_id = Self::buffer_id(&tile_list, ResourceAccess::ReadWrite, "tile list")?;
+        let groups = count.div_ceil(64);
+
+        encoder.clear_buffer(&counter, 0, None);
+        encoder.clear_buffer(&tile_count, 0, None);
+        {
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-geom"));
+            pass.set_pipeline(&self.fx.geom_cull);
+            pass.set_bindings(&[inst_id, vis_id, counter_id], &[count, w, h]);
+            pass.declare_uses(&[
+                ResourceUse::buffer(&instances, Access::READ),
+                ResourceUse::buffer(&visible, Access::WRITE),
+                ResourceUse::buffer(&counter, Access::READ | Access::WRITE),
+            ]);
+            pass.dispatch_workgroups(groups, 1, 1);
+
+            pass.set_pipeline(&self.fx.geom_bin_count);
+            pass.set_bindings(&[inst_id, vis_id, counter_id, count_id], &[count, w, h]);
+            pass.declare_uses(&[
+                ResourceUse::buffer(&instances, Access::READ),
+                ResourceUse::buffer(&visible, Access::READ),
+                ResourceUse::buffer(&counter, Access::READ),
+                ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
+            ]);
+            pass.dispatch_workgroups(groups, 1, 1);
+
+            pass.set_pipeline(&self.fx.geom_scan);
+            pass.set_bindings(&[count_id, start_id], &[tiles]);
+            pass.declare_uses(&[
+                ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
+                ResourceUse::buffer(&tile_start, Access::WRITE),
+            ]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&self.fx.geom_bin_fill);
+            pass.set_bindings(
+                &[inst_id, vis_id, counter_id, count_id, start_id, list_id],
+                &[count, w, h, capacity_u32],
+            );
+            pass.declare_uses(&[
+                ResourceUse::buffer(&instances, Access::READ),
+                ResourceUse::buffer(&visible, Access::READ),
+                ResourceUse::buffer(&counter, Access::READ),
+                ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
+                ResourceUse::buffer(&tile_start, Access::READ),
+                ResourceUse::buffer(&tile_list, Access::WRITE),
+            ]);
+            pass.dispatch_workgroups(groups, 1, 1);
+
+            let atlas = batch.atlas.as_ref().unwrap_or_else(|| working.texture());
+            let atlas_id = atlas
+                .bindless_id(ResourceAccess::Read, 0)
+                .ok_or(Error::MissingBindlessId("atlas"))?;
+            pass.set_pipeline(&self.fx.geom_raster);
+            pass.set_bindings(
+                &[
+                    accum
+                        .texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("accum"))?,
+                    reveal
+                        .texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("reveal"))?,
+                    inst_id,
+                    count_id,
+                    start_id,
+                    list_id,
+                    atlas_id,
+                ],
+                &[w, h, capacity_u32, atlas.width(), atlas.height()],
+            );
+            pass.declare_uses(&[
+                ResourceUse::texture(accum.texture(), Access::WRITE),
+                ResourceUse::texture(reveal.texture(), Access::WRITE),
+                ResourceUse::buffer(&instances, Access::READ),
+                ResourceUse::buffer(&tile_count, Access::READ),
+                ResourceUse::buffer(&tile_start, Access::READ),
+                ResourceUse::buffer(&tile_list, Access::READ),
+                ResourceUse::texture(atlas, Access::READ | Access::SAMPLED),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+
+            pass.set_pipeline(&self.fx.geom_resolve);
+            pass.set_bindings(
+                &[
+                    working
+                        .texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("working"))?,
+                    accum
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("accum"))?,
+                    reveal
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("reveal"))?,
+                ],
+                &[w, h],
+            );
+            pass.declare_uses(&[
+                ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
+                ResourceUse::texture(accum.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(reveal.texture(), Access::READ | Access::SAMPLED),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        Ok(())
     }
 
     /// Finish the frame: clear, composite layers in order, convert to the
@@ -518,6 +764,10 @@ impl Frame<'_> {
                 pass.declare_uses(&uses);
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
+        }
+
+        for batch in std::mem::take(&mut self.batches) {
+            self.encode_geometry(&mut encoder, &working, &batch)?;
         }
 
         if matches!(self.desc.output, Output::Linear) {
