@@ -1,0 +1,388 @@
+//! CPU reference implementation of the Phase 1 color pipeline.
+//!
+//! The GPU shaders mirror these formulas; pixel tests compare GPU output
+//! against this module. Tolerance for `Rgba16Float` storage is about
+//! `2e-3` absolute in linear space.
+
+use crate::{Blend, ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
+
+const fn kr_kb(matrix: Matrix) -> (f32, f32) {
+    match matrix {
+        Matrix::Bt601 => (0.299, 0.114),
+        Matrix::Bt709 | Matrix::Identity => (0.2126, 0.0722),
+        Matrix::Bt2020Ncl => (0.2627, 0.0593),
+    }
+}
+
+/// Normalized YCbCr (code ratios in `[0, 1]`) to nonlinear RGB.
+#[must_use]
+pub fn ycbcr_to_rgb(yuv: [f32; 3], meta: ColorMeta, bits: u32) -> [f32; 3] {
+    let (y, cb, cr) = match meta.range {
+        Range::Limited => {
+            let (scale, shift) = if bits >= 10 {
+                (1023.0, 4.0)
+            } else {
+                (255.0, 1.0)
+            };
+            (
+                16.0f32.mul_add(-shift, yuv[0] * scale) / (219.0 * shift),
+                128.0f32.mul_add(-shift, yuv[1] * scale) / (224.0 * shift),
+                128.0f32.mul_add(-shift, yuv[2] * scale) / (224.0 * shift),
+            )
+        }
+        Range::Full => (yuv[0], yuv[1] - 0.5, yuv[2] - 0.5),
+    };
+    let (kr, kb) = kr_kb(meta.matrix);
+    let kg = 1.0 - kr - kb;
+    let r = f32::mul_add(2.0 * (1.0 - kr), cr, y);
+    let b = f32::mul_add(2.0 * (1.0 - kb), cb, y);
+    let g = f32::mul_add(kb, -b, f32::mul_add(kr, -r, y)) / kg;
+    [r, g, b]
+}
+
+/// Nonlinear to linear per transfer function. PQ output has
+/// 10000 nits = 1.0; HLG output is scene-linear `[0, 1]`.
+#[must_use]
+pub fn to_linear(rgb: [f32; 3], transfer: Transfer) -> [f32; 3] {
+    rgb.map(|v| match transfer {
+        Transfer::Linear => v,
+        Transfer::Bt709 => {
+            if v < 0.081 {
+                v / 4.5
+            } else {
+                ((v + 0.099) / 1.099).max(0.0).powf(1.0 / 0.45)
+            }
+        }
+        Transfer::Srgb => {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).max(0.0).powf(2.4)
+            }
+        }
+        Transfer::Pq => {
+            let (m1, m2) = (0.159_301_76_f32, 78.843_75_f32);
+            let (c1, c2, c3) = (0.835_937_5_f32, 18.851_563_f32, 18.6875_f32);
+            let p = v.max(0.0).powf(1.0 / m2);
+            ((p - c1).max(0.0) / f32::mul_add(c3, -p, c2)).powf(1.0 / m1)
+        }
+        Transfer::Hlg => {
+            let (a, b, c) = (0.178_832_77_f32, 0.284_668_92_f32, 0.559_910_7_f32);
+            if v <= 0.5 {
+                v * v / 3.0
+            } else {
+                (((v - c) / a).exp() + b) / 12.0
+            }
+        }
+    })
+}
+
+fn mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    m.map(|row| f32::mul_add(row[2], v[2], f32::mul_add(row[1], v[1], row[0] * v[0])))
+}
+
+/// Linear primaries conversion. BT.601 uses the SMPTE-C approximation
+/// commonly used for SD content; sRGB shares BT.709 primaries.
+#[must_use]
+pub fn convert_primaries(rgb: [f32; 3], from: Primaries, working: WorkingSpace) -> [f32; 3] {
+    let to2020 = matches!(working, WorkingSpace::Linear2020);
+    match (from, to2020) {
+        (Primaries::Bt709 | Primaries::Srgb, false) | (Primaries::Bt2020, true) => rgb,
+        (Primaries::Bt2020, false) => mul(
+            [
+                [1.6605, -0.5876, -0.0728],
+                [-0.1246, 1.1329, -0.0083],
+                [-0.0182, -0.1006, 1.1187],
+            ],
+            rgb,
+        ),
+        (Primaries::Bt709 | Primaries::Srgb, true) => mul(
+            [
+                [0.6274, 0.3293, 0.0433],
+                [0.0691, 0.9195, 0.0114],
+                [0.0164, 0.0880, 0.8956],
+            ],
+            rgb,
+        ),
+        (Primaries::Bt601, false) => mul(
+            [
+                [0.9397, 0.0502, 0.0101],
+                [0.0178, 0.9658, 0.0164],
+                [-0.0016, -0.0044, 1.0060],
+            ],
+            rgb,
+        ),
+        (Primaries::Bt601, true) => convert_primaries(
+            convert_primaries(rgb, Primaries::Bt601, WorkingSpace::Linear709),
+            Primaries::Bt709,
+            WorkingSpace::Linear2020,
+        ),
+    }
+}
+
+/// Full input conversion: YCbCr code ratios to linear working-space RGB.
+#[must_use]
+pub fn yuv_to_working(
+    yuv: [f32; 3],
+    meta: ColorMeta,
+    bits: u32,
+    working: WorkingSpace,
+) -> [f32; 3] {
+    let rgb = ycbcr_to_rgb(yuv, meta, bits);
+    convert_primaries(to_linear(rgb, meta.transfer), meta.primaries, working)
+}
+
+/// RGB input conversion to linear working-space RGB.
+#[must_use]
+pub fn rgb_to_working(rgb: [f32; 3], meta: ColorMeta, working: WorkingSpace) -> [f32; 3] {
+    convert_primaries(to_linear(rgb, meta.transfer), meta.primaries, working)
+}
+
+/// Blend `src` over `dst` in linear space. Both are straight (non-premultiplied)
+/// RGBA; `opacity` scales the source alpha first.
+#[must_use]
+pub fn blend(dst: [f32; 4], src: [f32; 4], mode: Blend, opacity: f32) -> [f32; 4] {
+    let a = (src[3] * opacity).clamp(0.0, 1.0);
+    match mode {
+        Blend::AlphaMask => return [dst[0], dst[1], dst[2], dst[3] * a],
+        Blend::LumaMask => {
+            let luma = 0.0722f32.mul_add(src[2], 0.7152f32.mul_add(src[1], 0.2126 * src[0]));
+            return [
+                dst[0],
+                dst[1],
+                dst[2],
+                dst[3] * (luma * opacity).clamp(0.0, 1.0),
+            ];
+        }
+        _ => {}
+    }
+    let f = |d: f32, s: f32| match mode {
+        Blend::Normal | Blend::AlphaMask | Blend::LumaMask => s,
+        Blend::Add => d + s,
+        Blend::Screen => (1.0 - d).mul_add(-(1.0 - s), 1.0),
+        Blend::Multiply => d * s,
+        Blend::Overlay => {
+            if d < 0.5 {
+                2.0 * d * s
+            } else {
+                (2.0 * (1.0 - d)).mul_add(-(1.0 - s), 1.0)
+            }
+        }
+        Blend::Lighten => d.max(s),
+        Blend::Darken => d.min(s),
+    };
+    let out_a = dst[3].mul_add(1.0 - a, a);
+    let [dr, dg, db, _] = dst;
+    let [sr, sg, sb, _] = src;
+    [
+        dr.mul_add(1.0 - a, f(dr, sr) * a),
+        dg.mul_add(1.0 - a, f(dg, sg) * a),
+        db.mul_add(1.0 - a, f(db, sb) * a),
+        out_a,
+    ]
+}
+
+/// Tone map linear RGB. Input 1.0 is diffuse white.
+#[must_use]
+pub fn tone_map(rgb: [f32; 3], op: ToneMap) -> [f32; 3] {
+    match op {
+        ToneMap::None => rgb,
+        ToneMap::Aces => {
+            // ACES fitted (Stephen Hill): input/output matrices + RRT/ODT fit.
+            let x = mul(
+                [
+                    [0.59719, 0.35458, 0.04823],
+                    [0.07600, 0.90834, 0.01566],
+                    [0.02840, 0.13383, 0.83777],
+                ],
+                rgb,
+            );
+            let y = x.map(|v| {
+                let v = v.max(0.0);
+                f32::mul_add(v, v + 0.024_578_6, -0.000_090_537)
+                    / f32::mul_add(v, 0.983_729f32.mul_add(v, 0.432_951), 0.238_081)
+            });
+            mul(
+                [
+                    [1.60475, -0.53108, -0.07367],
+                    [-0.10208, 1.10813, -0.00605],
+                    [-0.00327, -0.07276, 1.07602],
+                ],
+                y,
+            )
+        }
+        ToneMap::AgX => {
+            // AgX approximation: inset matrix, log2 sigmoid, outset matrix.
+            let x = mul(
+                [
+                    [0.842_479_06, 0.078_433_6, 0.079_223_75],
+                    [0.042_328_24, 0.878_468_64, 0.079_166_99],
+                    [0.042_375_65, 0.078_433_6, 0.879_143],
+                ],
+                rgb,
+            );
+            let y = x.map(|v| {
+                let t =
+                    ((v.max(1e-10).log2() + 12.473_93) / (4.026_069 - -12.473_93)).clamp(0.0, 1.0);
+                let t2 = t * t;
+                let t4 = t2 * t2;
+                0.1191f32.mul_add(
+                    t,
+                    0.4298f32.mul_add(
+                        t2,
+                        f32::mul_add(
+                            6.868 * t2,
+                            -t,
+                            31.96f32.mul_add(t4, f32::mul_add(40.14 * t4, -t, 15.5 * t4 * t2)),
+                        ),
+                    ),
+                ) - 0.00232
+            });
+            mul(
+                [
+                    [1.196_879, -0.098_020_88, -0.099_029_74],
+                    [-0.052_896_85, 1.151_904, -0.098_961_18],
+                    [-0.052_971_635, -0.098_020_88, 1.151_992],
+                ],
+                y,
+            )
+        }
+    }
+}
+
+/// Encode linear working-space RGB to the output. Working-space 1.0 maps
+/// to 1000 nits for PQ; HLG treats it as scene white.
+#[must_use]
+pub fn encode(rgb: [f32; 3], working: WorkingSpace, output: Output, op: ToneMap) -> [f32; 3] {
+    match output {
+        Output::Linear => rgb,
+        Output::SdrSrgb => {
+            let mapped = tone_map(
+                convert_primaries(rgb, working_primaries(working), WorkingSpace::Linear709),
+                op,
+            );
+            mapped.map(|v| {
+                let v = v.clamp(0.0, 1.0);
+                if v <= 0.003_130_8 {
+                    v * 12.92
+                } else {
+                    1.055f32.mul_add(v.powf(1.0 / 2.4), -0.055)
+                }
+            })
+        }
+        Output::HdrPq => {
+            let mapped = tone_map(
+                convert_primaries(rgb, working_primaries(working), WorkingSpace::Linear2020),
+                op,
+            );
+            mapped.map(|v| {
+                // 1.0 = 1000 nits = 0.1 of the PQ range.
+                let y = (v.max(0.0) * 0.1).powf(0.159_301_76);
+                (18.851_563f32.mul_add(y, 0.835_937_5) / 18.6875f32.mul_add(y, 1.0)).powf(78.843_75)
+            })
+        }
+        Output::HdrHlg => {
+            let mapped = tone_map(
+                convert_primaries(rgb, working_primaries(working), WorkingSpace::Linear2020),
+                op,
+            );
+            mapped.map(|v| {
+                let v = v.max(0.0);
+                if v <= 1.0 / 12.0 {
+                    (3.0 * v).sqrt()
+                } else {
+                    0.178_832_77f32.mul_add(12.0f32.mul_add(v, -0.284_668_92).ln(), 0.559_910_7)
+                }
+            })
+        }
+    }
+}
+
+const fn working_primaries(working: WorkingSpace) -> Primaries {
+    match working {
+        WorkingSpace::Linear709 => Primaries::Bt709,
+        WorkingSpace::Linear2020 => Primaries::Bt2020,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: [f32; 3], b: [f32; 3], tol: f32) {
+        for i in 0..3 {
+            assert!((a[i] - b[i]).abs() < tol, "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn bt709_limited_white_black() {
+        let meta = ColorMeta::bt709_limited();
+        let white = yuv_to_working(
+            [235.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
+            meta,
+            8,
+            WorkingSpace::Linear709,
+        );
+        close(white, [1.0, 1.0, 1.0], 1e-4);
+        let black = yuv_to_working(
+            [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
+            meta,
+            8,
+            WorkingSpace::Linear709,
+        );
+        close(black, [0.0, 0.0, 0.0], 1e-4);
+    }
+
+    #[test]
+    fn bt709_red_vector() {
+        // BT.709 limited red (255,0,0 in nonlinear RGB): Y=63, Cb=102, Cr=240.
+        let meta = ColorMeta::bt709_limited();
+        let red = yuv_to_working(
+            [63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0],
+            meta,
+            8,
+            WorkingSpace::Linear709,
+        );
+        close(red, [1.0, 0.0, 0.0], 0.02);
+    }
+
+    #[test]
+    fn pq_roundtrip_via_encode() {
+        // Linear 2020 gray 1.0 (=1000 nits) encodes to PQ ~0.7518.
+        let encoded = encode(
+            [1.0, 1.0, 1.0],
+            WorkingSpace::Linear2020,
+            Output::HdrPq,
+            ToneMap::None,
+        );
+        close(encoded, [0.7518, 0.7518, 0.7518], 1e-3);
+        let back = to_linear(encoded, Transfer::Pq);
+        close(back, [0.1, 0.1, 0.1], 1e-4);
+    }
+
+    #[test]
+    fn tone_map_monotonic_and_bounded() {
+        for op in [ToneMap::Aces, ToneMap::AgX] {
+            let mut prev = -1.0;
+            for i in 0i16..=20 {
+                let v = f32::from(i) * 0.5;
+                let out = tone_map([v, v, v], op)[0];
+                assert!(out >= prev, "{op:?} not monotonic at {v}");
+                assert!(out < 1.05, "{op:?} unbounded at {v}: {out}");
+                prev = out;
+            }
+        }
+    }
+
+    #[test]
+    fn blend_modes() {
+        let dst = [0.2, 0.4, 0.6, 1.0];
+        let src = [0.5, 0.5, 0.5, 1.0];
+        assert_eq!(blend(dst, src, Blend::Normal, 1.0), [0.5, 0.5, 0.5, 1.0]);
+        let screen = blend(dst, src, Blend::Screen, 1.0);
+        close([screen[0], screen[1], screen[2]], [0.6, 0.7, 0.8], 1e-6);
+        let masked = blend(dst, [0.0, 0.0, 0.0, 0.5], Blend::AlphaMask, 1.0);
+        assert_eq!(masked[3], 0.5);
+    }
+}

@@ -1,7 +1,7 @@
-//! 色メタデータ。入力テクスチャの色空間を型で運ぶ。
-//! 変換は明示関数だけが行い、暗黙変換はしない。
+//! Color metadata. Texture color space travels as a type-level value;
+//! conversion happens only through explicit functions, never implicitly.
 
-/// 色域 (primaries)。
+/// Color primaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Primaries {
     Bt601,
@@ -10,7 +10,7 @@ pub enum Primaries {
     Srgb,
 }
 
-/// 伝達関数。
+/// Transfer function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Transfer {
     Linear,
@@ -20,14 +20,14 @@ pub enum Transfer {
     Hlg,
 }
 
-/// 信号レンジ。
+/// Signal range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Range {
     Limited,
     Full,
 }
 
-/// YCbCr マトリクス。RGB 入力では `None` 相当として使わない。
+/// YCbCr matrix. Unused for RGB input (`Identity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Matrix {
     Bt601,
@@ -36,7 +36,7 @@ pub enum Matrix {
     Identity,
 }
 
-/// テクスチャの色メタデータ。
+/// Color metadata of a texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColorMeta {
     pub primaries: Primaries,
@@ -46,6 +46,16 @@ pub struct ColorMeta {
 }
 
 impl ColorMeta {
+    #[must_use]
+    pub const fn bt601_limited() -> Self {
+        Self {
+            primaries: Primaries::Bt601,
+            transfer: Transfer::Bt709,
+            range: Range::Limited,
+            matrix: Matrix::Bt601,
+        }
+    }
+
     #[must_use]
     pub const fn bt709_limited() -> Self {
         Self {
@@ -76,7 +86,7 @@ impl ColorMeta {
         }
     }
 
-    /// 合成用リニア作業空間 (BT.709 primaries, linear, full)。
+    /// Linear working space (BT.709 primaries, linear, full range).
     #[must_use]
     pub const fn linear709() -> Self {
         Self {
@@ -88,7 +98,7 @@ impl ColorMeta {
     }
 }
 
-/// 作業空間。合成計算は全てここで行う。
+/// Working space. All compositing happens here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WorkingSpace {
     #[default]
@@ -111,14 +121,14 @@ impl WorkingSpace {
     }
 }
 
-/// 出力先。最終段のトーンマッピング/変換先 (Phase 1)。
+/// Output target: final tone mapping / conversion destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Output {
     #[default]
     SdrSrgb,
     HdrPq,
     HdrHlg,
-    /// 変換せずリニアのまま出す (中間出力・検証用)。
+    /// No conversion; linear working space as-is (intermediate / verification).
     Linear,
 }
 
@@ -137,4 +147,17 @@ impl Output {
             Self::Linear => working.meta(),
         }
     }
+}
+
+/// Tone mapping operator applied before SDR/HDR encoding.
+/// Ignored for [`Output::Linear`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ToneMap {
+    /// ACES fitted (Stephen Hill).
+    #[default]
+    Aces,
+    /// `AgX` approximation (sigmoid on log2 exposure).
+    AgX,
+    /// No tone mapping; values are clamped at encode time.
+    None,
 }

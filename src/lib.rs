@@ -1,18 +1,22 @@
-//! ephekta — `Zexium` と `ngpu` の間の描画・合成・エフェクト層。
+//! ephekta — rendering, compositing, and effects layer between Zexium
+//! and ngpu.
 //!
-//! 入力は「テクスチャ + 色メタデータ」、出力も同じ。デコード・present・
-//! encode は呼び出し側 (Zexium) の仕事で、ここは知らない。
-//! 合成計算はリニア作業空間 (`Rgba16Float`) で行う。
+//! Input is "texture + color metadata"; output is the same. Decoding,
+//! presentation, and encoding belong to the caller (Zexium).
+//! Compositing happens in a linear working space (`Rgba16Float`).
 //!
-//! Phase 0: 骨格。空フレーム (透明黒クリア) が通る所まで。
-//! レイヤ合成・色変換は Phase 1。
+//! Phase 1: one-frame vertical slice — NV12/YUV420P/P010 and RGBA input,
+//! BT.601/709/2020 conversion, linear blending, ACES/AgX tone mapping,
+//! sRGB/PQ/HLG output. See [`reference`] for the CPU mirror of the math.
 
 mod color;
 mod graph;
+pub mod reference;
 
-pub use color::{ColorMeta, Matrix, Output, Primaries, Range, Transfer, WorkingSpace};
+pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
 pub use graph::{Graph, Pass};
 pub use ngpu;
+pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 
 use std::fmt;
 use std::time::Duration;
@@ -23,17 +27,19 @@ use ngpu::api::{
     TextureFlags, TextureFormat, TextureKind, TexturePool,
 };
 
-/// 中間テクスチャプールの既定予算。4K `Rgba16Float` 1 枚 64MiB として 16 枚分。
+/// Default intermediate texture pool budget: sixteen 4K `Rgba16Float` frames.
 pub const DEFAULT_POOL_BUDGET: u64 = 1 << 30;
 
-/// 失敗は全てここに集約する。panic しない。
+/// All failures are reported here; the crate does not panic.
 #[derive(Debug)]
 pub enum Error {
     Ngpu(NgpuError),
-    /// フレームサイズが 0。
+    /// Frame size contains zero.
     InvalidSize([u32; 2]),
-    /// bindless id を取得できない (テクスチャ種別が合わない等)。
+    /// No bindless id for a texture (wrong texture kind, etc.).
     MissingBindlessId(&'static str),
+    /// Non-finite or non-positive transform / opacity value.
+    InvalidLayer(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -42,6 +48,7 @@ impl fmt::Display for Error {
             Self::Ngpu(e) => write!(f, "{e}"),
             Self::InvalidSize(size) => write!(f, "invalid frame size {size:?}"),
             Self::MissingBindlessId(label) => write!(f, "no bindless id for {label}"),
+            Self::InvalidLayer(what) => write!(f, "invalid layer: {what}"),
         }
     }
 }
@@ -56,12 +63,13 @@ impl From<NgpuError> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 1 フレームの記述。
+/// Description of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameDesc {
     pub size: [u32; 2],
     pub working: WorkingSpace,
     pub output: Output,
+    pub tone_map: ToneMap,
 }
 
 impl FrameDesc {
@@ -71,11 +79,12 @@ impl FrameDesc {
             size,
             working: WorkingSpace::Linear709,
             output: Output::SdrSrgb,
+            tone_map: ToneMap::Aces,
         }
     }
 }
 
-/// ブレンドモード (Phase 1 で実装)。
+/// Blend mode, applied in linear working space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Blend {
     #[default]
@@ -86,11 +95,29 @@ pub enum Blend {
     Overlay,
     Lighten,
     Darken,
+    /// Multiply destination alpha by source alpha.
     AlphaMask,
+    /// Multiply destination alpha by source luma.
     LumaMask,
 }
 
-/// レイヤ配置。平行移動・スケール・回転 (2.5D は Phase 3)。
+impl Blend {
+    const fn code(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Add => 1,
+            Self::Screen => 2,
+            Self::Multiply => 3,
+            Self::Overlay => 4,
+            Self::Lighten => 5,
+            Self::Darken => 6,
+            Self::AlphaMask => 7,
+            Self::LumaMask => 8,
+        }
+    }
+}
+
+/// Layer placement: translation (pixels), scale, rotation (radians).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
     pub translate: [f32; 2],
@@ -115,12 +142,34 @@ impl Default for Transform {
     }
 }
 
-/// ephekta 本体。ngpu ハンドルは軽量な共有参照なので複製を保持する。
+/// Layer input: an RGBA texture or a planar video frame.
+/// Plane layout follows ngpu's video module (NV12: R8 + Rg8,
+/// YUV420P: R8 x3, P010: Rg8 + Rgba8 holding raw 16-bit codes).
+#[derive(Clone, Copy)]
+pub enum LayerSource<'a> {
+    Rgba(&'a Texture),
+    Video(&'a PlanarVideoFrame),
+}
+
+struct LayerRecord {
+    planes: [Texture; 3],
+    mode: u32,
+    src_size: [u32; 2],
+    meta: ColorMeta,
+    transform: Transform,
+    blend: Blend,
+    opacity: f32,
+}
+
+/// ephekta context. ngpu handles are lightweight shared references;
+/// clones are retained.
 pub struct Ephekta {
     device: Device,
     queue: Queue,
     pool: TexturePool,
     clear: ComputePipeline,
+    composite: ComputePipeline,
+    output: ComputePipeline,
     readback: ComputePipeline,
 }
 
@@ -139,20 +188,30 @@ fn pipeline(device: &Device, label: &str, source: &str) -> Result<ComputePipelin
 impl Ephekta {
     /// # Errors
     ///
-    /// シェーダコンパイルやパイプライン作成に失敗した場合。
+    /// Shader compilation or pipeline creation fails.
     pub fn new(device: &Device, queue: &Queue) -> Result<Self> {
         Self::with_pool_budget(device, queue, DEFAULT_POOL_BUDGET)
     }
 
     /// # Errors
     ///
-    /// シェーダコンパイルやパイプライン作成に失敗した場合。
+    /// Shader compilation or pipeline creation fails.
     pub fn with_pool_budget(device: &Device, queue: &Queue, budget_bytes: u64) -> Result<Self> {
         Ok(Self {
             device: device.clone(),
             queue: queue.clone(),
             pool: TexturePool::new(device, queue, budget_bytes),
             clear: pipeline(device, "ephekta-clear", include_str!("shader/clear.slang"))?,
+            composite: pipeline(
+                device,
+                "ephekta-composite",
+                include_str!("shader/composite.slang"),
+            )?,
+            output: pipeline(
+                device,
+                "ephekta-output",
+                include_str!("shader/output.slang"),
+            )?,
             readback: pipeline(
                 device,
                 "ephekta-readback",
@@ -161,11 +220,11 @@ impl Ephekta {
         })
     }
 
-    /// フレーム記録を開始する。
+    /// Begin recording a frame.
     ///
     /// # Errors
     ///
-    /// サイズが 0 の場合。
+    /// Frame size contains zero.
     pub fn begin(&mut self, desc: FrameDesc) -> Result<Frame<'_>> {
         if desc.size[0] == 0 || desc.size[1] == 0 {
             return Err(Error::InvalidSize(desc.size));
@@ -176,88 +235,267 @@ impl Ephekta {
             fx: self,
             desc,
             graph,
-            layers: 0,
+            layers: Vec::new(),
         })
     }
 }
 
-/// 記録中フレーム。即時記録し、内部グラフに pass を積む。
+/// Frame being recorded. Layers are stored and encoded at [`Frame::finish`].
 pub struct Frame<'a> {
     fx: &'a mut Ephekta,
     desc: FrameDesc,
     graph: Graph,
-    layers: usize,
+    layers: Vec<LayerRecord>,
+}
+
+const fn matrix_code(matrix: Matrix) -> u32 {
+    match matrix {
+        Matrix::Bt601 => 0,
+        Matrix::Bt709 => 1,
+        Matrix::Bt2020Ncl => 2,
+        Matrix::Identity => 3,
+    }
+}
+
+const fn transfer_code(transfer: Transfer) -> u32 {
+    match transfer {
+        Transfer::Linear => 0,
+        Transfer::Bt709 => 1,
+        Transfer::Srgb => 2,
+        Transfer::Pq => 3,
+        Transfer::Hlg => 4,
+    }
+}
+
+const fn primaries_code(primaries: Primaries) -> u32 {
+    match primaries {
+        Primaries::Bt601 => 0,
+        Primaries::Bt709 => 1,
+        Primaries::Bt2020 => 2,
+        Primaries::Srgb => 3,
+    }
 }
 
 impl Frame<'_> {
-    /// レイヤを 1 枚積む (Phase 1 で合成を実装。Phase 0 は記録のみ)。
+    /// Composite one layer over the layers below it.
     ///
     /// # Errors
     ///
-    /// 現時点では失敗しない。API 形を先に固定する。
+    /// Transform or opacity is non-finite, or scale is not positive.
     pub fn layer(
         &mut self,
-        _texture: &Texture,
-        _meta: ColorMeta,
-        _transform: Transform,
-        _blend: Blend,
+        source: LayerSource<'_>,
+        meta: ColorMeta,
+        transform: Transform,
+        blend: Blend,
+        opacity: f32,
     ) -> Result<()> {
-        self.layers += 1;
+        let finite = transform.translate.iter().all(|v| v.is_finite())
+            && transform.scale.iter().all(|v| v.is_finite() && *v > 0.0)
+            && transform.rotation.is_finite()
+            && opacity.is_finite();
+        if !finite {
+            return Err(Error::InvalidLayer("non-finite transform or opacity"));
+        }
+        let record = match source {
+            LayerSource::Rgba(texture) => LayerRecord {
+                planes: [texture.clone(), texture.clone(), texture.clone()],
+                mode: 0,
+                src_size: [texture.width(), texture.height()],
+                meta,
+                transform,
+                blend,
+                opacity,
+            },
+            LayerSource::Video(frame) => {
+                let planes = frame.planes();
+                let first = planes
+                    .first()
+                    .ok_or(Error::InvalidLayer("video frame has no planes"))?;
+                let pick = |i: usize| planes.get(i).unwrap_or(first).clone();
+                LayerRecord {
+                    planes: [pick(0), pick(1), pick(2)],
+                    mode: match frame.format() {
+                        VideoFormat::Nv12 => 1,
+                        VideoFormat::Yuv420p => 2,
+                        VideoFormat::P010 => 3,
+                    },
+                    src_size: [frame.width(), frame.height()],
+                    meta,
+                    transform,
+                    blend,
+                    opacity,
+                }
+            }
+        };
+        self.layers.push(record);
         self.graph.push(Pass::Composite);
         Ok(())
     }
 
     #[must_use]
     pub const fn layer_count(&self) -> usize {
-        self.layers
+        self.layers.len()
     }
 
-    /// フレームを確定し、作業空間テクスチャを返す。
-    /// 出力変換 (ACES/AgX 等) は Phase 1。Phase 0 はリニアのまま。
-    ///
-    /// # Errors
-    ///
-    /// プール枯渇、bindless id 取得失敗、提出失敗の場合。
-    pub fn finish(self) -> Result<OutputFrame> {
+    fn acquire(&self, label: &'static str) -> Result<PooledTexture> {
         let [w, h] = self.desc.size;
-        let target = self.fx.pool.acquire(&TextureDesc {
-            label: Some("ephekta-working"),
+        Ok(self.fx.pool.acquire(&TextureDesc {
+            label: Some(label),
             width: w,
             height: h,
             format: TextureFormat::Rgba16Float,
             kind: TextureKind::DirectInterpolated,
             flags: TextureFlags::COPY_SRC,
             mip_levels: 1,
-        })?;
-        let target_id = target
+        })?)
+    }
+
+    fn encode_output(
+        &mut self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: &PooledTexture,
+        working_read_id: ngpu::api::BindlessId,
+    ) -> Result<PooledTexture> {
+        let [w, h] = self.desc.size;
+        self.graph.push(Pass::Output);
+        let out = self.acquire("ephekta-output")?;
+        let out_id = out
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
+            .ok_or(Error::MissingBindlessId("output"))?;
+        {
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-output"));
+            pass.set_pipeline(&self.fx.output);
+            let words = [
+                w,
+                h,
+                match self.desc.output {
+                    Output::SdrSrgb => 0,
+                    Output::HdrPq => 1,
+                    Output::HdrHlg => 2,
+                    Output::Linear => 3,
+                },
+                match self.desc.tone_map {
+                    ToneMap::Aces => 0,
+                    ToneMap::AgX => 1,
+                    ToneMap::None => 2,
+                },
+                match self.desc.working {
+                    WorkingSpace::Linear709 => 0,
+                    WorkingSpace::Linear2020 => 1,
+                },
+            ];
+            pass.set_bindings(&[out_id, working_read_id], &words);
+            pass.declare_uses(&[
+                ResourceUse::texture(out.texture(), Access::WRITE),
+                ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        Ok(out)
+    }
+
+    /// Finish the frame: clear, composite layers in order, convert to the
+    /// output space, and return the output texture with its metadata.
+    ///
+    /// # Errors
+    ///
+    /// Pool exhaustion, missing bindless id, or submit failure.
+    pub fn finish(mut self) -> Result<OutputFrame> {
+        let [w, h] = self.desc.size;
+        let working = self.acquire("ephekta-working")?;
+        let working_id = working
+            .texture()
+            .bindless_id(ResourceAccess::Write, 0)
+            .ok_or(Error::MissingBindlessId("working"))?;
+        let working_read_id = working
+            .texture()
+            .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
         let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta"));
-            // Phase 0: Clear のみ実体がある。Composite は Phase 1。
-            if self.graph.passes().contains(&Pass::Clear) {
-                pass.set_pipeline(&self.fx.clear);
-                pass.set_bindings(&[target_id], &[w, h]);
-                pass.declare_uses(&[ResourceUse::texture(target.texture(), Access::WRITE)]);
+            pass.set_pipeline(&self.fx.clear);
+            pass.set_bindings(&[working_id], &[w, h]);
+            pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+
+            let working_code = match self.desc.working {
+                WorkingSpace::Linear709 => 0,
+                WorkingSpace::Linear2020 => 1,
+            };
+            for layer in &self.layers {
+                let mut ids = [working_id; 4];
+                for (slot, plane) in ids.iter_mut().skip(1).zip(&layer.planes) {
+                    *slot = plane
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("layer plane"))?;
+                }
+                let t = layer.transform;
+                let words = [
+                    w,
+                    h,
+                    layer.src_size[0],
+                    layer.src_size[1],
+                    layer.mode,
+                    matrix_code(layer.meta.matrix),
+                    match layer.meta.range {
+                        Range::Limited => 0,
+                        Range::Full => 1,
+                    },
+                    transfer_code(layer.meta.transfer),
+                    primaries_code(layer.meta.primaries),
+                    working_code,
+                    layer.blend.code(),
+                    layer.opacity.to_bits(),
+                    t.translate[0].to_bits(),
+                    t.translate[1].to_bits(),
+                    t.scale[0].to_bits(),
+                    t.scale[1].to_bits(),
+                    t.rotation.to_bits(),
+                ];
+                pass.set_pipeline(&self.fx.composite);
+                pass.set_bindings(&ids, &words);
+                let mut uses = vec![ResourceUse::texture(
+                    working.texture(),
+                    Access::READ | Access::WRITE,
+                )];
+                uses.extend(
+                    layer
+                        .planes
+                        .iter()
+                        .map(|plane| ResourceUse::texture(plane, Access::READ | Access::SAMPLED)),
+                );
+                pass.declare_uses(&uses);
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
         }
+
+        if matches!(self.desc.output, Output::Linear) {
+            let index = self.fx.queue.submit([encoder.finish()?])?;
+            self.fx.queue.wait_timeout(index, Duration::from_secs(30))?;
+            return Ok(OutputFrame {
+                texture: working,
+                size: self.desc.size,
+                meta: self.desc.output.meta(self.desc.working),
+            });
+        }
+
+        let out = self.encode_output(&mut encoder, &working, working_read_id)?;
         let index = self.fx.queue.submit([encoder.finish()?])?;
         self.fx.queue.wait_timeout(index, Duration::from_secs(30))?;
-
         Ok(OutputFrame {
-            texture: target,
+            texture: out,
             size: self.desc.size,
-            meta: self.desc.working.meta(),
+            meta: self.desc.output.meta(self.desc.working),
         })
     }
 }
 
-/// 確定フレーム。テクスチャはプール貸し出しで、破棄で戻る。
-/// 参照を複製して保持しないこと (再利用後は別内容になる)。
+/// Finished frame. The texture is pooled; dropping returns it.
+/// Do not retain cloned references to it (contents change on reuse).
 pub struct OutputFrame {
     texture: PooledTexture,
     size: [u32; 2],
@@ -280,11 +518,11 @@ impl OutputFrame {
         self.meta
     }
 
-    /// リニア RGBA を f32 で読み戻す (検証・プレビュー用)。
+    /// Read RGBA values as `f32` (verification / preview).
     ///
     /// # Errors
     ///
-    /// bindless id 取得失敗、提出・読み戻し失敗の場合。
+    /// Missing bindless id, submit, or readback failure.
     pub fn read_pixels(&self, fx: &Ephekta) -> Result<Vec<[f32; 4]>> {
         let [w, h] = self.size;
         let bytes = u64::from(w) * u64::from(h) * 16;
@@ -298,7 +536,7 @@ impl OutputFrame {
         let source_id = self
             .texture()
             .bindless_id(ResourceAccess::Read, 0)
-            .ok_or(Error::MissingBindlessId("working"))?;
+            .ok_or(Error::MissingBindlessId("output"))?;
         let output_id = staging
             .bindless_id(ResourceAccess::Write)
             .ok_or(Error::MissingBindlessId("staging"))?;

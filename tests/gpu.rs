@@ -1,10 +1,14 @@
-//! 空フレームが GPU で通ること (Phase 0 の検証)。
-//! アダプタ無し環境では skip。CI は `EPHEKTA_REQUIRE_GPU=1` で必須化。
+//! GPU pixel tests against the CPU reference (`ephekta::reference`).
+//! Skipped without an adapter; CI sets `EPHEKTA_REQUIRE_GPU=1`.
 
-use ephekta::ngpu::api::{Device, Instance, RequestAdapterOptions, RuntimeDescriptor};
-use ephekta::{ColorMeta, Ephekta, FrameDesc};
+use ephekta::ngpu::api::{Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor};
+use ephekta::reference;
+use ephekta::{
+    Blend, ColorMeta, Ephekta, FrameDesc, LayerSource, Output, PlanarVideoFrame, ToneMap,
+    Transform, VideoFormat, WorkingSpace,
+};
 
-fn gpu() -> Option<(Device, ephekta::ngpu::api::Queue)> {
+fn gpu() -> Option<(Device, Queue)> {
     let require = std::env::var_os("EPHEKTA_REQUIRE_GPU").is_some();
     let attempt = (|| {
         let instance = Instance::new()?;
@@ -23,11 +27,29 @@ fn gpu() -> Option<(Device, ephekta::ngpu::api::Queue)> {
     }
 }
 
+fn linear_desc(size: [u32; 2]) -> FrameDesc {
+    FrameDesc {
+        size,
+        working: WorkingSpace::Linear709,
+        output: Output::Linear,
+        tone_map: ToneMap::None,
+    }
+}
+
+fn assert_close(actual: [f32; 4], expected: [f32; 3], tol: f32) {
+    for i in 0..3 {
+        assert!(
+            (actual[i] - expected[i]).abs() < tol,
+            "channel {i}: {actual:?} vs {expected:?}"
+        );
+    }
+}
+
 #[test]
 fn empty_frame_is_transparent_black() {
     let Some((device, queue)) = gpu() else { return };
     let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let frame = fx.begin(FrameDesc::new([64, 64])).expect("begin");
+    let frame = fx.begin(linear_desc([64, 64])).expect("begin");
     assert_eq!(frame.layer_count(), 0);
     let out = frame.finish().expect("finish");
     assert_eq!(out.size(), [64, 64]);
@@ -42,4 +64,110 @@ fn zero_size_is_error() {
     let Some((device, queue)) = gpu() else { return };
     let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
     assert!(fx.begin(FrameDesc::new([0, 64])).is_err());
+}
+
+#[test]
+fn nv12_bt709_matches_reference() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // 4x4 NV12, BT.709 limited red: Y=63, Cb=102, Cr=240.
+    let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
+    video
+        .upload(
+            &queue,
+            &[&[63u8; 16], &[102, 240, 102, 240, 102, 240, 102, 240]],
+        )
+        .expect("upload");
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Video(&video),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    let out = frame.finish().expect("finish");
+    let pixels = out.read_pixels(&fx).expect("readback");
+    let expected = reference::yuv_to_working(
+        [63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0],
+        ColorMeta::bt709_limited(),
+        8,
+        WorkingSpace::Linear709,
+    );
+    for px in &pixels {
+        assert_close(*px, expected, 2e-3);
+        assert!((px[3] - 1.0).abs() < 2e-3);
+    }
+}
+
+#[test]
+fn p010_bt2020_pq_matches_reference() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // P010 gray at PQ code for ~1000 nits: Y10=723 (limited), chroma neutral 512.
+    // Stored as 16-bit LE with the 10-bit code in the top bits.
+    let y16 = (723u16 << 6).to_le_bytes();
+    let c16 = (512u16 << 6).to_le_bytes();
+    let y_plane: Vec<u8> = y16.iter().copied().cycle().take(4 * 4 * 2).collect();
+    let uv_plane: Vec<u8> = [c16, c16].concat().repeat(4);
+    let video = PlanarVideoFrame::new(&device, VideoFormat::P010, 4, 4).expect("video");
+    video
+        .upload(&queue, &[&y_plane, &uv_plane])
+        .expect("upload");
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Video(&video),
+            ColorMeta::bt2020_pq_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    let out = frame.finish().expect("finish");
+    let pixels = out.read_pixels(&fx).expect("readback");
+    let expected = reference::yuv_to_working(
+        [723.0 / 1023.0, 512.0 / 1023.0, 512.0 / 1023.0],
+        ColorMeta::bt2020_pq_limited(),
+        10,
+        WorkingSpace::Linear709,
+    );
+    for px in &pixels {
+        assert_close(*px, expected, 5e-3);
+    }
+}
+
+#[test]
+fn srgb_output_with_aces_matches_reference() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // NV12 white through ACES + sRGB encode.
+    let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
+    video
+        .upload(&queue, &[&[235u8; 16], &[128u8; 8]])
+        .expect("upload");
+    let mut frame = fx.begin(FrameDesc::new([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Video(&video),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    let out = frame.finish().expect("finish");
+    assert_eq!(out.meta(), ColorMeta::srgb_full());
+    let pixels = out.read_pixels(&fx).expect("readback");
+    let expected = reference::encode(
+        [1.0, 1.0, 1.0],
+        WorkingSpace::Linear709,
+        Output::SdrSrgb,
+        ToneMap::Aces,
+    );
+    for px in &pixels {
+        assert_close(*px, expected, 5e-3);
+    }
 }

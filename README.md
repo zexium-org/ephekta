@@ -1,8 +1,10 @@
 # ephekta
 
-Zexium (Rust 動画編集) と ngpu の間の描画・合成・エフェクト層。
+Rendering, compositing, and effects layer between Zexium (Rust video
+editor) and ngpu.
 
-入力は「テクスチャ + 色メタデータ」、出力も同じ。合成はリニア作業空間
-(`Rgba16Float`) で行い、最終段で ACES/AgX + sRGB/PQ/HLG へ変換する。
+Input is "texture + color metadata"; output is the same. Compositing
+happens in a linear working space (`Rgba16Float`), with ACES/AgX tone
+mapping and sRGB/PQ/HLG conversion at the final stage.
 
-計画は [PLAN.md](PLAN.md)。Phase 0 (骨格・空フレーム) 実装済み。
+See [PLAN.md](PLAN.md). Phase 1 (one-frame vertical slice) implemented.
