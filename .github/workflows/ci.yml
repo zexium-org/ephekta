@@ -12,7 +12,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# rust-cache は使わない (contixion で truncate 埋め込み Slang を再利用した実績)。
+# No rust-cache (it once restored a truncated embedded Slang in contixion).
 env:
   CARGO_TERM_COLOR: always
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Windows は WARP、macOS は Metal で GPU テスト必須。
+      # GPU tests are required: WARP on Windows, Metal on macOS.
       - if: runner.os != 'Linux'
         env:
           EPHEKTA_REQUIRE_GPU: "1"
