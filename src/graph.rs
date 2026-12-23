@@ -1,11 +1,13 @@
-//! フレームグラフ最小形。pass の順序だけを持つ。
-//! barrier は ngpu の `declare_uses` から submit 時に導出されるため、
-//! ここでは依存解析をしない。pass 数が増えたら資源寿命解析を足す。
+//! Minimal frame graph: pass order only.
+//! Barriers are derived by ngpu `declare_uses` at submit time, so no
+//! dependency analysis happens here yet. Resource lifetime analysis will
+//! be added as the pass count grows.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
     Clear,
     Composite,
+    Output,
 }
 
 #[derive(Debug, Default)]
