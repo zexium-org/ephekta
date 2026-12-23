@@ -7,12 +7,14 @@
 //!
 //! Phase 1: one-frame vertical slice; Phase 2: zero-copy import (see [`import`]) — NV12/YUV420P/P010 and RGBA input,
 //! BT.601/709/2020 conversion, linear blending, ACES/AgX tone mapping,
-//! sRGB/PQ/HLG output. See [`reference`] for the CPU mirror of the math.
+//! sRGB/PQ/HLG output. See [`crate::reference`] for the CPU mirror of the math.
+//! Phase 5: lighting / RT (see [`lighting`]).
 
 mod color;
 pub mod geometry;
 mod graph;
 pub mod import;
+pub mod lighting;
 pub mod post;
 pub mod reference;
 
@@ -20,6 +22,7 @@ pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, 
 pub use geometry::{Instance, Shape};
 pub use graph::{Graph, Pass};
 pub use import::{ImportedFrame, ImportedTexture};
+pub use lighting::{Light, LightingOptions, LitQuad, ShadowMode};
 pub use ngpu;
 pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 pub use ngpu::api::{
@@ -53,6 +56,10 @@ pub enum Error {
     InvalidInstance,
     /// Invalid post effect parameters.
     InvalidEffect,
+    /// Invalid lighting scene parameters.
+    InvalidLighting,
+    /// Ray-query shadows requested on an adapter without `RAY_QUERY`.
+    RayQueryUnsupported,
 }
 
 impl fmt::Display for Error {
@@ -64,6 +71,10 @@ impl fmt::Display for Error {
             Self::InvalidLayer(what) => write!(f, "invalid layer: {what}"),
             Self::InvalidInstance => write!(f, "invalid instance parameters"),
             Self::InvalidEffect => write!(f, "invalid post effect parameters"),
+            Self::InvalidLighting => write!(f, "invalid lighting parameters"),
+            Self::RayQueryUnsupported => {
+                write!(f, "adapter does not support ray query")
+            }
         }
     }
 }
@@ -193,10 +204,22 @@ pub struct Ephekta {
     geom_raster: ComputePipeline,
     geom_resolve: ComputePipeline,
     post: ComputePipeline,
+    light_visibility: ComputePipeline,
+    light_shade: ComputePipeline,
+    light_temporal: ComputePipeline,
+    light_atrous: ComputePipeline,
+    light_shade_rt: Option<ComputePipeline>,
+    /// SVGF history: (shaded, visibility, size) of the previous frame.
+    history: Option<(PooledTexture, PooledTexture, [u32; 2])>,
 }
 
 fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
     let source = format!("{}{}", include_str!("shader/geom_common.slang"), entry);
+    pipeline(device, label, &source)
+}
+
+fn lighting_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
+    let source = format!("{}{}", include_str!("shader/lighting_common.slang"), entry);
     pipeline(device, label, &source)
 }
 
@@ -275,6 +298,28 @@ impl Ephekta {
                 include_str!("shader/geom_resolve.slang"),
             )?,
             post: pipeline(device, "ephekta-post", include_str!("shader/post.slang"))?,
+            light_visibility: lighting_pipeline(
+                device,
+                "ephekta-light-visibility",
+                include_str!("shader/lighting_visibility.slang"),
+            )?,
+            light_shade: lighting_pipeline(
+                device,
+                "ephekta-light-shade",
+                include_str!("shader/lighting_shade.slang"),
+            )?,
+            light_temporal: lighting_pipeline(
+                device,
+                "ephekta-light-temporal",
+                include_str!("shader/lighting_temporal.slang"),
+            )?,
+            light_atrous: lighting_pipeline(
+                device,
+                "ephekta-light-atrous",
+                include_str!("shader/lighting_atrous.slang"),
+            )?,
+            light_shade_rt: None,
+            history: None,
         })
     }
 
@@ -296,6 +341,7 @@ impl Ephekta {
             layers: Vec::new(),
             batches: Vec::new(),
             effects: Vec::new(),
+            scenes: Vec::new(),
         })
     }
 }
@@ -308,6 +354,7 @@ pub struct Frame<'a> {
     layers: Vec<LayerRecord>,
     batches: Vec<geometry::InstanceBatch>,
     effects: Vec<Effect>,
+    scenes: Vec<lighting::LightingScene>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -726,6 +773,377 @@ impl Frame<'_> {
         }
     }
 
+    /// Record a lighting scene: visibility buffer, deferred shading,
+    /// soft shadows, reflection/refraction, SVGF denoising. Applied
+    /// after layers and geometry, before post effects.
+    ///
+    /// # Errors
+    ///
+    /// Invalid quad/light/options, or more than 8 lights.
+    pub fn lighting(
+        &mut self,
+        quads: &[LitQuad],
+        lights: &[Light],
+        options: LightingOptions,
+    ) -> Result<()> {
+        options.validate()?;
+        if lights.len() > 8 {
+            return Err(Error::InvalidLighting);
+        }
+        for quad in quads {
+            quad.validate()?;
+        }
+        for light in lights {
+            light.validate()?;
+        }
+        self.scenes.push(lighting::LightingScene {
+            quads: quads.to_vec(),
+            lights: lights.to_vec(),
+            options,
+        });
+        self.graph.push(Pass::Lighting);
+        Ok(())
+    }
+
+    fn packed_buffer(&self, label: &'static str, lanes: &[[f32; 4]]) -> Result<ngpu::api::Buffer> {
+        let buffer = self.storage_buffer(label, (lanes.len().max(1) * 16) as u64, 16)?;
+        let mut raw = Vec::with_capacity(lanes.len().max(1) * 16);
+        for lane in lanes {
+            for v in lane {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if raw.is_empty() {
+            raw.resize(16, 0);
+        }
+        self.fx.queue.write_buffer(&buffer, 0, &raw)?;
+        Ok(buffer)
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn encode_lighting(
+        &mut self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: PooledTexture,
+        scene: &lighting::LightingScene,
+    ) -> Result<PooledTexture> {
+        let [w, h] = self.desc.size;
+        if scene.quads.is_empty() {
+            return Ok(working);
+        }
+        let quad_lanes: Vec<[f32; 4]> = scene
+            .quads
+            .iter()
+            .flat_map(lighting::LitQuad::pack)
+            .collect();
+        let light_lanes: Vec<[f32; 4]> = scene
+            .lights
+            .iter()
+            .flat_map(lighting::Light::pack)
+            .collect();
+        let quads_buf = self.packed_buffer("ephekta-lit-quads", &quad_lanes)?;
+        let lights_buf = self.packed_buffer("ephekta-lights", &light_lanes)?;
+        let params_buf = self.packed_buffer(
+            "ephekta-light-params",
+            &[
+                [
+                    scene.options.ambient[0],
+                    scene.options.ambient[1],
+                    scene.options.ambient[2],
+                    0.0,
+                ],
+                [
+                    scene.options.environment[0],
+                    scene.options.environment[1],
+                    scene.options.environment[2],
+                    0.0,
+                ],
+            ],
+        )?;
+        let quad_count = u32::try_from(scene.quads.len()).map_err(|_| Error::InvalidLighting)?;
+        let light_count = u32::try_from(scene.lights.len()).map_err(|_| Error::InvalidLighting)?;
+        let samples = scene.options.shadow_samples.clamp(1, 64);
+
+        let vis = self.acquire("ephekta-visibility")?;
+        {
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-lighting"));
+            pass.set_pipeline(&self.fx.light_visibility);
+            pass.set_bindings(
+                &[
+                    vis.texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("visibility"))?,
+                    Self::buffer_id(&quads_buf, ResourceAccess::Read, "lit quads")?,
+                ],
+                &[w, h, quad_count],
+            );
+            pass.declare_uses(&[
+                ResourceUse::texture(vis.texture(), Access::WRITE),
+                ResourceUse::buffer(&quads_buf, Access::READ),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+
+        let shaded = self.acquire("ephekta-shaded")?;
+        let shade_ids = [
+            shaded
+                .texture()
+                .bindless_id(ResourceAccess::Write, 0)
+                .ok_or(Error::MissingBindlessId("shaded"))?,
+            vis.texture()
+                .bindless_id(ResourceAccess::Read, 0)
+                .ok_or(Error::MissingBindlessId("visibility"))?,
+            working
+                .texture()
+                .bindless_id(ResourceAccess::Read, 0)
+                .ok_or(Error::MissingBindlessId("working"))?,
+            Self::buffer_id(&quads_buf, ResourceAccess::Read, "lit quads")?,
+            Self::buffer_id(&lights_buf, ResourceAccess::Read, "lights")?,
+            Self::buffer_id(&params_buf, ResourceAccess::Read, "light params")?,
+        ];
+        let shade_uses = [
+            ResourceUse::texture(shaded.texture(), Access::WRITE),
+            ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
+            ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
+            ResourceUse::buffer(&quads_buf, Access::READ),
+            ResourceUse::buffer(&lights_buf, Access::READ),
+            ResourceUse::buffer(&params_buf, Access::READ),
+        ];
+        match scene.options.shadow_mode {
+            ShadowMode::Analytic => {
+                let mut pass = encoder.begin_compute_pass(Some("ephekta-shade"));
+                pass.set_pipeline(&self.fx.light_shade);
+                pass.set_bindings(&shade_ids, &[w, h, quad_count, light_count, samples]);
+                pass.declare_uses(&shade_uses);
+                pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            }
+            ShadowMode::RayQuery => {
+                let tlas = self.build_tlas(encoder, scene)?;
+                if self.fx.light_shade_rt.is_none() {
+                    self.fx.light_shade_rt = Some(lighting_pipeline(
+                        &self.fx.device,
+                        "ephekta-light-shade-rt",
+                        include_str!("shader/lighting_rt.slang"),
+                    )?);
+                }
+                let pipeline = self
+                    .fx
+                    .light_shade_rt
+                    .as_ref()
+                    .ok_or(Error::RayQueryUnsupported)?;
+                let tlas_id = tlas.bindless_id().ok_or(Error::MissingBindlessId("tlas"))?;
+                let mut ids = vec![tlas_id];
+                ids.extend_from_slice(&shade_ids);
+                let mut pass = encoder.begin_compute_pass(Some("ephekta-shade-rt"));
+                pass.set_pipeline(pipeline);
+                pass.set_bindings(&ids, &[w, h, quad_count, light_count, samples]);
+                pass.declare_uses(&shade_uses);
+                pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+                // Keep the TLAS alive until submit: leak into history
+                // slot is wrong; instead retain via a thread-local is
+                // also wrong. The encoder retains accel builds, and
+                // the TLAS keeps its BLASes; dropping our handle here
+                // defers GPU teardown until in-flight work retires
+                // (ngpu deferred destroy), so this is safe.
+                drop(tlas);
+            }
+        }
+
+        // SVGF: temporal accumulation, then a-trous iterations.
+        let mut current = shaded;
+        if scene.options.temporal_alpha < 1.0
+            && let Some((history, history_vis, history_size)) = self.fx.history.take()
+            && history_size == self.desc.size
+        {
+            let dst = self.acquire("ephekta-temporal")?;
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
+            pass.set_pipeline(&self.fx.light_temporal);
+            pass.set_bindings(
+                &[
+                    dst.texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("temporal"))?,
+                    current
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("shaded"))?,
+                    history
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("history"))?,
+                    vis.texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("visibility"))?,
+                    history_vis
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("history vis"))?,
+                ],
+                &[w, h, scene.options.temporal_alpha.to_bits()],
+            );
+            pass.declare_uses(&[
+                ResourceUse::texture(dst.texture(), Access::WRITE),
+                ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(history.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(history_vis.texture(), Access::READ | Access::SAMPLED),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            current = dst;
+        }
+        for iteration in 0..scene.options.denoise_iterations {
+            let dst = self.acquire("ephekta-atrous")?;
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-atrous"));
+            pass.set_pipeline(&self.fx.light_atrous);
+            pass.set_bindings(
+                &[
+                    dst.texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("atrous"))?,
+                    current
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("shaded"))?,
+                    vis.texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("visibility"))?,
+                ],
+                &[w, h, 1u32 << iteration],
+            );
+            pass.declare_uses(&[
+                ResourceUse::texture(dst.texture(), Access::WRITE),
+                ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            current = dst;
+        }
+        // Retain for next frame's temporal accumulation; return a
+        // copy so the pooled history textures stay checked out.
+        let out = self.acquire("ephekta-lit")?;
+        {
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-lit-copy"));
+            pass.set_pipeline(&self.fx.light_temporal);
+            pass.set_bindings(
+                &[
+                    out.texture()
+                        .bindless_id(ResourceAccess::Write, 0)
+                        .ok_or(Error::MissingBindlessId("lit"))?,
+                    current
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("shaded"))?,
+                    current
+                        .texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("shaded"))?,
+                    vis.texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("visibility"))?,
+                    vis.texture()
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("visibility"))?,
+                ],
+                &[w, h, 1.0f32.to_bits()],
+            );
+            pass.declare_uses(&[
+                ResourceUse::texture(out.texture(), Access::WRITE),
+                ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
+            ]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        self.fx.history = Some((current, vis, self.desc.size));
+        Ok(out)
+    }
+
+    fn build_tlas(
+        &self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        scene: &lighting::LightingScene,
+    ) -> Result<ngpu::api::AccelerationStructure> {
+        use ngpu::api::{
+            AccelBuild, AccelInstance, BufferFlags, BufferInitDesc, BufferKind, RuntimeFeatures,
+        };
+        if !self
+            .fx
+            .device
+            .runtime()
+            .capabilities()
+            .features
+            .contains(RuntimeFeatures::RAY_QUERY)
+        {
+            return Err(Error::RayQueryUnsupported);
+        }
+        // Unit quad in the z=0 plane, scaled/rotated per instance.
+        let positions: [[f32; 3]; 6] = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ];
+        let mut raw = Vec::with_capacity(72);
+        for p in positions {
+            for v in p {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let vertices = self.fx.device.create_buffer_init(&BufferInitDesc {
+            label: Some("ephekta-quad-vertices"),
+            contents: &raw,
+            kind: BufferKind::Scattered,
+            element_stride: Some(12),
+            flags: BufferFlags::ACCEL_INPUT,
+        })?;
+        let blas = self.fx.device.create_blas(2, 6, 12)?;
+        let count = u32::try_from(scene.quads.len()).map_err(|_| Error::InvalidLighting)?;
+        let tlas = self.fx.device.create_tlas(count)?;
+        encoder.build_acceleration_structure(&AccelBuild::Blas {
+            dest: &blas,
+            vertex_buffer: &vertices,
+            vertex_offset: 0,
+            vertex_count: 6,
+            vertex_stride: 12,
+            index_buffer: None,
+            index_offset: 0,
+            index_count: 0,
+        });
+        let instances: Vec<AccelInstance<'_>> = scene
+            .quads
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let (c, s) = (q.rotation.cos(), q.rotation.sin());
+                AccelInstance {
+                    blas: &blas,
+                    transform: [
+                        c * q.half_size[0],
+                        -s * q.half_size[1],
+                        0.0,
+                        q.center[0],
+                        s * q.half_size[0],
+                        c * q.half_size[1],
+                        0.0,
+                        q.center[1],
+                        0.0,
+                        0.0,
+                        1.0,
+                        q.center[2],
+                    ],
+                    mask: 0xFF,
+                    custom_index: u32::try_from(i).unwrap_or(0),
+                }
+            })
+            .collect();
+        encoder.build_acceleration_structure(&AccelBuild::Tlas {
+            dest: &tlas,
+            instances: &instances,
+        });
+        Ok(tlas)
+    }
+
     #[must_use]
     pub const fn layer_count(&self) -> usize {
         self.layers.len()
@@ -1041,6 +1459,10 @@ impl Frame<'_> {
 
         for batch in std::mem::take(&mut self.batches) {
             self.encode_geometry(&mut encoder, &working, &batch)?;
+        }
+
+        for scene in std::mem::take(&mut self.scenes) {
+            working = self.encode_lighting(&mut encoder, working, &scene)?;
         }
 
         for effect in std::mem::take(&mut self.effects) {
