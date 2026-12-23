@@ -7,6 +7,11 @@ import ngpu_std;
 // primaries: 0=BT601, 1=BT709, 2=BT2020, 3=sRGB; working: 0=709, 1=2020
 // blend: 0=normal 1=add 2=screen 3=multiply 4=overlay 5=lighten 6=darken
 //        7=alpha mask 8=luma mask
+// Layer parameters arrive in a params buffer, not push-constant user
+// words: 17 words exceed ngpu's 8-word user slot limit.
+// params: [width, height, src_width, src_height, mode, matrix, range,
+//          transfer, primaries, working, blend, opacity bits, tx bits,
+//          ty bits, sx bits, sy bits, rotation bits]
 
 float4 load_clamped(Interpolated<float4> tex, int2 p, int2 size) {
     int2 c = clamp(p, int2(0, 0), size - int2(1, 1));
@@ -90,11 +95,25 @@ void cs_main(DirectSpatial<float4> dst,
              Interpolated<float4> plane0,
              Interpolated<float4> plane1,
              Interpolated<float4> plane2,
-             uint width, uint height, uint src_width, uint src_height,
-             uint mode, uint matrix, uint range, uint transfer,
-             uint primaries, uint working, uint blend,
-             float opacity, float tx, float ty, float sx, float sy, float rotation,
+             Scattered<uint> params,
              ThreadId id) {
+    uint width = params[0];
+    uint height = params[1];
+    uint src_width = params[2];
+    uint src_height = params[3];
+    uint mode = params[4];
+    uint matrix = params[5];
+    uint range = params[6];
+    uint transfer = params[7];
+    uint primaries = params[8];
+    uint working = params[9];
+    uint blend = params[10];
+    float opacity = asfloat(params[11]);
+    float tx = asfloat(params[12]);
+    float ty = asfloat(params[13]);
+    float sx = asfloat(params[14]);
+    float sy = asfloat(params[15]);
+    float rotation = asfloat(params[16]);
     if (id.x >= width || id.y >= height) { return; }
     // Inverse transform: destination pixel center to layer space.
     float2 p = float2(float(id.x) + 0.5, float(id.y) + 0.5) - float2(tx, ty);

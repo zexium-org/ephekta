@@ -1524,6 +1524,48 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
+        // Layer parameters (17 words) exceed ngpu's 8 push-constant
+        // user slots, so each layer gets a params buffer (same pattern
+        // as the post pass). Buffers stay alive until after submit.
+        let working_code = match self.desc.working {
+            WorkingSpace::Linear709 => 0,
+            WorkingSpace::Linear2020 => 1,
+        };
+        let mut layer_params = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let t = layer.transform;
+            let words = [
+                w,
+                h,
+                layer.src_size[0],
+                layer.src_size[1],
+                layer.mode,
+                matrix_code(layer.meta.matrix),
+                match layer.meta.range {
+                    Range::Limited => 0,
+                    Range::Full => 1,
+                },
+                transfer_code(layer.meta.transfer),
+                primaries_code(layer.meta.primaries),
+                working_code,
+                layer.blend.code(),
+                layer.opacity.to_bits(),
+                t.translate[0].to_bits(),
+                t.translate[1].to_bits(),
+                t.scale[0].to_bits(),
+                t.scale[1].to_bits(),
+                t.rotation.to_bits(),
+            ];
+            let params =
+                self.storage_buffer("ephekta-composite-params", (words.len() * 4) as u64, 4)?;
+            let mut raw = Vec::with_capacity(words.len() * 4);
+            for word in words {
+                raw.extend_from_slice(&word.to_le_bytes());
+            }
+            self.fx.queue.write_buffer(&params, 0, &raw)?;
+            layer_params.push(params);
+        }
+
         let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta"));
@@ -1532,46 +1574,20 @@ impl Frame<'_> {
             pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
 
-            let working_code = match self.desc.working {
-                WorkingSpace::Linear709 => 0,
-                WorkingSpace::Linear2020 => 1,
-            };
-            for layer in &self.layers {
-                let mut ids = [working_id; 4];
-                for (slot, plane) in ids.iter_mut().skip(1).zip(&layer.planes) {
+            for (layer, params) in self.layers.iter().zip(&layer_params) {
+                let mut ids = [working_id; 5];
+                for (slot, plane) in ids.iter_mut().skip(1).take(3).zip(&layer.planes) {
                     *slot = plane
                         .bindless_id(ResourceAccess::Read, 0)
                         .ok_or(Error::MissingBindlessId("layer plane"))?;
                 }
-                let t = layer.transform;
-                let words = [
-                    w,
-                    h,
-                    layer.src_size[0],
-                    layer.src_size[1],
-                    layer.mode,
-                    matrix_code(layer.meta.matrix),
-                    match layer.meta.range {
-                        Range::Limited => 0,
-                        Range::Full => 1,
-                    },
-                    transfer_code(layer.meta.transfer),
-                    primaries_code(layer.meta.primaries),
-                    working_code,
-                    layer.blend.code(),
-                    layer.opacity.to_bits(),
-                    t.translate[0].to_bits(),
-                    t.translate[1].to_bits(),
-                    t.scale[0].to_bits(),
-                    t.scale[1].to_bits(),
-                    t.rotation.to_bits(),
-                ];
+                ids[4] = Self::buffer_id(params, ResourceAccess::Read, "composite params")?;
                 pass.set_pipeline(&self.fx.composite);
-                pass.set_bindings(&ids, &words);
-                let mut uses = vec![ResourceUse::texture(
-                    working.texture(),
-                    Access::READ | Access::WRITE,
-                )];
+                pass.set_bindings(&ids, &[]);
+                let mut uses = vec![
+                    ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
+                    ResourceUse::buffer(params, Access::READ),
+                ];
                 uses.extend(
                     layer
                         .planes
@@ -1762,5 +1778,14 @@ mod tests {
             ColorMeta::linear709()
         );
         assert_eq!(Transform::identity().scale, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn composite_params_use_buffer_not_user_words() {
+        // 17 layer words exceed ngpu's 8 push-constant user slots;
+        // as entry scalars they generated undefined `_uw8`..`_uw16`.
+        let source = include_str!("shader/composite.slang");
+        assert!(source.contains("Scattered<uint> params"));
+        assert!(!source.contains("uint width, uint height"));
     }
 }
