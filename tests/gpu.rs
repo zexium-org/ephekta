@@ -171,3 +171,39 @@ fn srgb_output_with_aces_matches_reference() {
         assert_close(*px, expected, 5e-3);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn import_rejects_bogus_dma_buf_gracefully() {
+    use ephekta::{DmaBufPlane, ExternalHandle, ImportedFrame};
+    let Some((device, _queue)) = gpu() else {
+        return;
+    };
+    // /dev/null is not a dma-buf: import must error, never panic or copy.
+    let file = std::fs::File::open("/dev/null").expect("dev null");
+    let handle = ExternalHandle::DmaBuf {
+        fds: vec![file.into()],
+        modifier: 0,
+        planes: vec![
+            DmaBufPlane {
+                fd_index: 0,
+                offset: 0,
+                row_pitch: 4,
+            },
+            DmaBufPlane {
+                fd_index: 0,
+                offset: 16,
+                row_pitch: 4,
+            },
+        ],
+    };
+    let result = ImportedFrame::new(
+        &device,
+        VideoFormat::Nv12,
+        [4, 4],
+        ColorMeta::bt709_limited(),
+        &handle,
+        None,
+    );
+    assert!(result.is_err(), "bogus dma-buf must not import");
+}
