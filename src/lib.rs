@@ -9,6 +9,9 @@
 //! BT.601/709/2020 conversion, linear blending, ACES/AgX tone mapping,
 //! sRGB/PQ/HLG output. See [`crate::reference`] for the CPU mirror of the math.
 //! Phase 5: lighting / RT (see [`lighting`]).
+//! Phase 6: hybrid GI (emissive quads as area lights, in
+//! [`lighting`]), depth of field / motion blur ([`post::Effect`]),
+//! TAA + spatial upscale (see [`temporal`]).
 
 mod color;
 pub mod geometry;
@@ -17,6 +20,7 @@ pub mod import;
 pub mod lighting;
 pub mod post;
 pub mod reference;
+pub mod temporal;
 
 pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
 pub use geometry::{Instance, Shape};
@@ -29,6 +33,7 @@ pub use ngpu::api::{
     DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle,
 };
 pub use post::Effect;
+pub use temporal::{TaaOptions, UpscaleOptions};
 
 use std::fmt;
 use std::time::Duration;
@@ -60,6 +65,8 @@ pub enum Error {
     InvalidLighting,
     /// Ray-query shadows requested on an adapter without `RAY_QUERY`.
     RayQueryUnsupported,
+    /// Invalid TAA / upscale parameters.
+    InvalidTemporal,
 }
 
 impl fmt::Display for Error {
@@ -75,6 +82,7 @@ impl fmt::Display for Error {
             Self::RayQueryUnsupported => {
                 write!(f, "adapter does not support ray query")
             }
+            Self::InvalidTemporal => write!(f, "invalid temporal parameters"),
         }
     }
 }
@@ -209,8 +217,11 @@ pub struct Ephekta {
     light_temporal: ComputePipeline,
     light_atrous: ComputePipeline,
     light_shade_rt: Option<ComputePipeline>,
+    temporal: ComputePipeline,
     /// SVGF history: (shaded, visibility, size) of the previous frame.
     history: Option<(PooledTexture, PooledTexture, [u32; 2])>,
+    /// TAA history: (resolved, size) of the previous frame.
+    taa_history: Option<(PooledTexture, [u32; 2])>,
 }
 
 fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
@@ -319,7 +330,13 @@ impl Ephekta {
                 include_str!("shader/lighting_atrous.slang"),
             )?,
             light_shade_rt: None,
+            temporal: pipeline(
+                device,
+                "ephekta-temporal",
+                include_str!("shader/temporal.slang"),
+            )?,
             history: None,
+            taa_history: None,
         })
     }
 
@@ -342,6 +359,8 @@ impl Ephekta {
             batches: Vec::new(),
             effects: Vec::new(),
             scenes: Vec::new(),
+            taa: None,
+            upscale: None,
         })
     }
 }
@@ -355,6 +374,8 @@ pub struct Frame<'a> {
     batches: Vec<geometry::InstanceBatch>,
     effects: Vec<Effect>,
     scenes: Vec<lighting::LightingScene>,
+    taa: Option<TaaOptions>,
+    upscale: Option<UpscaleOptions>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -515,6 +536,41 @@ impl Frame<'_> {
         effect.validate()?;
         self.effects.push(effect);
         self.graph.push(Pass::Post);
+        Ok(())
+    }
+
+    /// Record TAA resolve against the previous frame's resolved
+    /// image (kept in [`Ephekta`]). Applied after post effects,
+    /// before upscale/output. Pair with [`temporal::jitter`].
+    /// History is dropped when the frame size changes.
+    ///
+    /// # Errors
+    ///
+    /// Invalid options, or TAA already recorded for this frame.
+    pub fn taa(&mut self, options: TaaOptions) -> Result<()> {
+        options.validate()?;
+        if self.taa.is_some() {
+            return Err(Error::InvalidTemporal);
+        }
+        self.taa = Some(options);
+        self.graph.push(Pass::Temporal);
+        Ok(())
+    }
+
+    /// Record spatial upscale to `options.target`. Applied after
+    /// TAA, before output conversion; the output frame takes the
+    /// target size.
+    ///
+    /// # Errors
+    ///
+    /// Target outside 1x..=4x per axis, or upscale already recorded.
+    pub fn upscale(&mut self, options: UpscaleOptions) -> Result<()> {
+        options.validate(self.desc.size)?;
+        if self.upscale.is_some() {
+            return Err(Error::InvalidTemporal);
+        }
+        self.upscale = Some(options);
+        self.graph.push(Pass::Upscale);
         Ok(())
     }
 
@@ -712,6 +768,28 @@ impl Frame<'_> {
                 size: lut_size,
                 data,
             } => simple(9, &[[*lut_size as f32, 0.0, 0.0, 0.0]], None, data),
+            Effect::DepthOfField {
+                depth,
+                focus_depth,
+                aperture,
+                max_radius,
+                blades,
+            } => simple(
+                13,
+                &[[*focus_depth, *aperture, *max_radius, *blades as f32]],
+                Some(depth),
+                &[],
+            ),
+            Effect::MotionBlur {
+                velocity,
+                shutter,
+                samples,
+            } => simple(
+                14,
+                &[[*shutter, *samples as f32, 0.0, 0.0]],
+                Some(velocity),
+                &[],
+            ),
             Effect::Bloom {
                 threshold,
                 knee,
@@ -858,6 +936,7 @@ impl Frame<'_> {
                     scene.options.environment[2],
                     0.0,
                 ],
+                [scene.options.gi_strength, 0.0, 0.0, 0.0],
             ],
         )?;
         let quad_count = u32::try_from(scene.quads.len()).map_err(|_| Error::InvalidLighting)?;
@@ -1162,15 +1241,61 @@ impl Frame<'_> {
         })?)
     }
 
+    /// One temporal-shader pass: mode 0 TAA resolve, mode 1 upscale.
+    #[expect(clippy::too_many_arguments)]
+    fn encode_temporal(
+        &self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        dst: &PooledTexture,
+        dst_size: [u32; 2],
+        src: &Texture,
+        history: &Texture,
+        mode: u32,
+        alpha: f32,
+        sharpness: f32,
+    ) -> Result<()> {
+        let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
+        pass.set_pipeline(&self.fx.temporal);
+        pass.set_bindings(
+            &[
+                dst.texture()
+                    .bindless_id(ResourceAccess::Write, 0)
+                    .ok_or(Error::MissingBindlessId("temporal dst"))?,
+                src.bindless_id(ResourceAccess::Read, 0)
+                    .ok_or(Error::MissingBindlessId("temporal src"))?,
+                history
+                    .bindless_id(ResourceAccess::Read, 0)
+                    .ok_or(Error::MissingBindlessId("temporal history"))?,
+            ],
+            &[
+                dst_size[0],
+                dst_size[1],
+                src.width(),
+                src.height(),
+                mode,
+                alpha.to_bits(),
+                sharpness.to_bits(),
+            ],
+        );
+        pass.declare_uses(&[
+            ResourceUse::texture(dst.texture(), Access::WRITE),
+            ResourceUse::texture(src, Access::READ | Access::SAMPLED),
+            ResourceUse::texture(history, Access::READ | Access::SAMPLED),
+        ]);
+        pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
+        Ok(())
+    }
+
     fn encode_output(
         &mut self,
         encoder: &mut ngpu::api::CommandEncoder,
         working: &PooledTexture,
         working_read_id: ngpu::api::BindlessId,
+        size: [u32; 2],
     ) -> Result<PooledTexture> {
-        let [w, h] = self.desc.size;
+        let [w, h] = size;
         self.graph.push(Pass::Output);
-        let out = self.acquire("ephekta-output")?;
+        let out = self.acquire_sized("ephekta-output", size)?;
         let out_id = out
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
@@ -1390,6 +1515,7 @@ impl Frame<'_> {
     /// # Errors
     ///
     /// Pool exhaustion, missing bindless id, or submit failure.
+    #[expect(clippy::too_many_lines)]
     pub fn finish(mut self) -> Result<OutputFrame> {
         let [w, h] = self.desc.size;
         let mut working = self.acquire("ephekta-working")?;
@@ -1468,6 +1594,60 @@ impl Frame<'_> {
         for effect in std::mem::take(&mut self.effects) {
             working = self.apply_effect(&mut encoder, working, &effect)?;
         }
+
+        if let Some(options) = self.taa {
+            let history = match self.fx.taa_history.take() {
+                Some((texture, size)) if size == self.desc.size => Some(texture),
+                _ => None,
+            };
+            if let Some(history) = history {
+                let resolved = self.acquire("ephekta-taa")?;
+                self.encode_temporal(
+                    &mut encoder,
+                    &resolved,
+                    self.desc.size,
+                    working.texture(),
+                    history.texture(),
+                    0,
+                    options.current_weight,
+                    0.0,
+                )?;
+                working = resolved;
+            }
+            // Retain a copy as next frame's history (post mode 12
+            // with scale 0 is an exact copy).
+            let copy = self.acquire("ephekta-taa-history")?;
+            self.encode_post_pass(
+                &mut encoder,
+                &copy,
+                self.desc.size,
+                working.texture(),
+                working.texture(),
+                &[[0.0; 4]],
+                &[],
+                12,
+            )?;
+            self.fx.taa_history = Some((copy, self.desc.size));
+        }
+
+        let mut final_size = self.desc.size;
+        let upscale = self.upscale.filter(|o| o.target != self.desc.size);
+        if let Some(options) = upscale {
+            let dst = self.acquire_sized("ephekta-upscale", options.target)?;
+            self.encode_temporal(
+                &mut encoder,
+                &dst,
+                options.target,
+                working.texture(),
+                working.texture(),
+                1,
+                1.0,
+                options.sharpness,
+            )?;
+            working = dst;
+            final_size = options.target;
+        }
+
         let working_read_id = working
             .texture()
             .bindless_id(ResourceAccess::Read, 0)
@@ -1478,17 +1658,17 @@ impl Frame<'_> {
             self.fx.queue.wait_timeout(index, Duration::from_secs(30))?;
             return Ok(OutputFrame {
                 texture: working,
-                size: self.desc.size,
+                size: final_size,
                 meta: self.desc.output.meta(self.desc.working),
             });
         }
 
-        let out = self.encode_output(&mut encoder, &working, working_read_id)?;
+        let out = self.encode_output(&mut encoder, &working, working_read_id, final_size)?;
         let index = self.fx.queue.submit([encoder.finish()?])?;
         self.fx.queue.wait_timeout(index, Duration::from_secs(30))?;
         Ok(OutputFrame {
             texture: out,
-            size: self.desc.size,
+            size: final_size,
             meta: self.desc.output.meta(self.desc.working),
         })
     }
