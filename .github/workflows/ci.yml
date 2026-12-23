@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# rust-cache は使わない (contixion で truncate 埋め込み Slang を再利用した実績)。
+env:
+  CARGO_TERM_COLOR: always
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Windows は WARP、macOS は Metal で GPU テスト必須。
+      - if: runner.os != 'Linux'
+        env:
+          EPHEKTA_REQUIRE_GPU: "1"
+        run: cargo test --all-features -- --test-threads=1 --nocapture
+      - if: runner.os == 'Linux'
+        run: cargo test --all-features
+
+  docs:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo doc --all-features --no-deps
+
+  gpu:
+    runs-on: ubuntu-latest
+    container: ghcr.io/koubaa/goldy/lavapipe-ci:latest
+    env:
+      EPHEKTA_REQUIRE_GPU: "1"
+      VK_ICD_FILENAMES: /etc/goldy-lavapipe-icd.json
+      VK_LAYER_PATH: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: vulkaninfo --summary
+      - env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --all-features --test gpu -- --test-threads=1 --nocapture
