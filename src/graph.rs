@@ -10,6 +10,8 @@ pub enum Pass {
     Geometry,
     Lighting,
     Post,
+    Temporal,
+    Upscale,
     Output,
 }
 

@@ -17,6 +17,16 @@
 //!   is never selected implicitly and errors when the adapter lacks
 //!   `RAY_QUERY` instead of falling back silently.
 //!
+//! Hybrid GI (Phase 6, item 9): emissive quads act as area lights.
+//! Each shaded pixel gathers irradiance from every other emissive
+//! quad (form-factor approximation: emitter area and facing cosines
+//! over squared distance), occluded by the same analytic ray/quad
+//! test as shadows, then denoised by the SVGF stages below. Screen-
+//! space-only GI was rejected: it cannot see emissive layers outside
+//! the frame, which is exactly the video-editor case (neon text
+//! lighting a floor). Controlled by
+//! [`LightingOptions::gi_strength`]; 0 disables it.
+//!
 //! SVGF: temporal accumulation against the previous frame's shaded
 //! result (kept in [`crate::Ephekta`]), then edge-aware à-trous
 //! iterations guided by visibility depth/id. History is dropped when
@@ -211,6 +221,9 @@ pub struct LightingOptions {
     /// Temporal accumulation weight of the current frame, in (0, 1].
     /// 1 disables history reuse.
     pub temporal_alpha: f32,
+    /// Hybrid GI strength: emissive quads as area lights (see module
+    /// docs). 0 disables, 1 is physical scale for this approximation.
+    pub gi_strength: f32,
 }
 
 impl Default for LightingOptions {
@@ -222,6 +235,7 @@ impl Default for LightingOptions {
             environment: [0.1, 0.12, 0.16],
             denoise_iterations: 2,
             temporal_alpha: 0.2,
+            gi_strength: 1.0,
         }
     }
 }
@@ -233,7 +247,9 @@ impl LightingOptions {
             && self.temporal_alpha.is_finite()
             && self.temporal_alpha > 0.0
             && self.temporal_alpha <= 1.0
-            && self.denoise_iterations <= 5;
+            && self.denoise_iterations <= 5
+            && self.gi_strength.is_finite()
+            && self.gi_strength >= 0.0;
         if ok {
             Ok(())
         } else {
@@ -337,6 +353,60 @@ fn occluded(
     false
 }
 
+/// CPU reference: hybrid-GI irradiance at `point`.
+///
+/// From emissive quads (excluding `self_index`), before albedo.
+/// Mirrors the shade shader form factor and analytic occlusion.
+#[must_use]
+pub fn reference_gi(
+    point: [f32; 3],
+    normal: [f32; 3],
+    self_index: usize,
+    quads: &[LitQuad],
+    strength: f32,
+) -> [f32; 3] {
+    let n = normalize(normal);
+    let mut out = [0.0; 3];
+    for (i, quad) in quads.iter().enumerate() {
+        if i == self_index || quad.opacity <= 0.0 {
+            continue;
+        }
+        if quad.emissive.iter().all(|e| *e <= 0.0) {
+            continue;
+        }
+        let delta = [
+            quad.center[0] - point[0],
+            quad.center[1] - point[1],
+            quad.center[2] - point[2],
+        ];
+        let dist = length(delta).max(1e-6);
+        let dir = [delta[0] / dist, delta[1] / dist, delta[2] / dist];
+        let cos_receiver = dot(n, dir).clamp(0.0, 1.0);
+        let emitter_normal = if length(quad.normal) > 1e-6 {
+            normalize(quad.normal)
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let cos_emitter = dot(emitter_normal, [-dir[0], -dir[1], -dir[2]]).clamp(0.0, 1.0);
+        if cos_receiver <= 0.0 || cos_emitter <= 0.0 {
+            continue;
+        }
+        if occluded(point, dir, dist * 0.99, self_index, quads) {
+            continue;
+        }
+        let area = 4.0 * quad.half_size[0] * quad.half_size[1];
+        let form = area * cos_receiver * cos_emitter / dist.mul_add(dist, area);
+        for (o, e) in out.iter_mut().zip(quad.emissive) {
+            *o = (e * form).mul_add(strength, *o);
+        }
+    }
+    out
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[2].mul_add(b[2], a[1].mul_add(b[1], a[0] * b[0]))
+}
+
 /// Deterministic disc tap (golden-angle spiral), radius in pixels.
 #[expect(clippy::cast_precision_loss)]
 fn disc_offset(tap: u32, taps: u32, radius: f32) -> [f32; 2] {
@@ -418,6 +488,28 @@ mod tests {
         let head = reference_fresnel(1.0, [1.0; 3], 0.0);
         let grazing = reference_fresnel(0.0, [1.0; 3], 0.0);
         assert!(head[0] < 0.05 && grazing[0] > 0.99);
+    }
+
+    #[test]
+    fn emissive_quad_lights_neighbor() {
+        let mut emitter = LitQuad::new([32.0, 32.0, 0.0], [10.0, 10.0], [0.0; 3]);
+        emitter.emissive = [2.0, 0.5, 0.0];
+        emitter.normal = [0.0, 0.0, 1.0]; // emits toward the floor (+z)
+        let floor = LitQuad::new([32.0, 32.0, 40.0], [30.0, 30.0], [1.0; 3]);
+        let quads = [floor, emitter];
+        // Floor point facing the emitter (normal toward camera/-z).
+        let gi = reference_gi([32.0, 32.0, 40.0], [0.0, 0.0, -1.0], 0, &quads, 1.0);
+        assert!(gi[0] > 0.05, "{gi:?}");
+        assert!(gi[0] > gi[1] && gi[1] > 0.0);
+        // Strength 0 and back-facing receiver both give zero.
+        assert_eq!(
+            reference_gi([32.0, 32.0, 40.0], [0.0, 0.0, -1.0], 0, &quads, 0.0),
+            [0.0; 3]
+        );
+        assert_eq!(
+            reference_gi([32.0, 32.0, 40.0], [0.0, 0.0, 1.0], 0, &quads, 1.0),
+            [0.0; 3]
+        );
     }
 
     #[test]

@@ -48,9 +48,15 @@ All 16 items get done; order follows dependencies.
 - Prerequisite: ngpu DX12 ray_query crash root cause (unresolved)
 - Verification: same scene on WARP/Metal/lavapipe, noise and frame time
 
-### Phase 6: GI, DoF, upscaling (items 9, 13, 16)
-- Hybrid GI, DoF/motion blur, TAA/FSR port
-- Verification: quality and performance numbers before adoption
+### Phase 6: GI, DoF, upscaling (items 9, 13, 16) (done)
+- Hybrid GI: emissive quads as area lights (form factor + analytic
+  occlusion), SVGF-denoised; screen-space-only GI rejected (cannot
+  see off-frame emissive layers)
+- DoF (CoC gather, disc/polygon bokeh) and velocity motion blur as
+  post effects with caller-supplied depth/velocity textures
+- TAA (neighborhood-clamped history, Halton jitter helper) and own
+  spatial upscale (Catmull-Rom + detail boost); FSR not ported, so
+  no license question. Quality measured via `temporal::psnr`
 
 ## ngpu gaps (fill in this order)
 

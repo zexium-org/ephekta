@@ -56,9 +56,10 @@ void cs_shade_rt(Accel scene, DirectSpatial<float4> dst,
             ? rt_shadow(scene, lights, i, point, normal, samples)
             : 1.0;
     }
-    float3 lit = shade_pixel(quads, quad_index, lights, light_count, shadow,
+    float3 lit = shade_pixel(quads, quad_index, quad_count,
+                             lights, light_count, shadow,
                              point, normal, background.rgb,
-                             params[0].rgb, params[1].rgb,
+                             params[0].rgb, params[1].rgb, params[2].x,
                              float2(id.xy), size);
     dst[id.xy] = float4(lerp(background.rgb, lit, coverage),
                         max(background.a, coverage));

@@ -3,7 +3,8 @@ import ngpu_std;
 // Post effects, linear working space. Modes:
 // 0 blur H, 1 blur V, 2 radial, 3 directional, 4 chromatic,
 // 5 displacement, 6 grade, 7 curves, 8 hsl, 9 lut3d,
-// 10 bloom extract, 11 tent downsample, 12 add upsampled aux * scale.
+// 10 bloom extract, 11 tent downsample, 12 add upsampled aux * scale,
+// 13 depth of field (aux = depth, R), 14 motion blur (aux = velocity, RG).
 // params: float4 array, layout per mode (see lib.rs encode_post).
 
 float4 load_clamp(Interpolated<float4> tex, int2 p, uint2 size) {
@@ -196,6 +197,62 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
         float scale = params[0].x;
         float4 up = sample_bilinear(aux, uv, aux_size);
         result = float4(center.rgb + up.rgb * scale, center.a);
+    } else if (mode == 13u) {
+        // params[0] = focus_depth, aperture, max_radius, blades.
+        float focus = params[0].x;
+        float aperture = params[0].y;
+        float max_radius = params[0].z;
+        int blades = int(params[0].w);
+        float depth = load_clamp(aux, p, aux_size).r;
+        float radius = min(aperture * abs(depth - focus) / max(depth, 1e-6),
+                           max_radius);
+        if (radius < 0.5) {
+            result = center;
+        } else {
+            float4 sum = float4(0.0);
+            float weight_sum = 0.0;
+            for (int i = 0; i < 32; i++) {
+                float frac = (float(i) + 0.5) / 32.0;
+                float r = radius * sqrt(frac);
+                float theta = float(i) * 2.399963;
+                if (blades >= 3) {
+                    // Polygon bokeh: pull the disc boundary in between
+                    // blade vertices.
+                    float sector = 6.2831853 / float(blades);
+                    float a = fmod(theta, sector) - sector * 0.5;
+                    r *= cos(sector * 0.5) / max(cos(a), 1e-6);
+                }
+                int2 offset = int2(round(float2(cos(theta), sin(theta)) * r));
+                float4 sample = load_clamp(src, p + offset, src_size);
+                float sample_depth = load_clamp(aux, p + offset, aux_size).r;
+                float sample_radius = min(
+                    aperture * abs(sample_depth - focus) / max(sample_depth, 1e-6),
+                    max_radius);
+                // Gather weight: a sample contributes where its own
+                // CoC reaches this pixel; in-focus foreground does
+                // not bleed over blurred background.
+                float w = clamp(sample_radius - length(float2(offset)) + 1.0,
+                                0.0, 1.0);
+                sum += sample * w;
+                weight_sum += w;
+            }
+            result = weight_sum > 1e-6 ? sum / weight_sum : center;
+            result.a = center.a;
+        }
+    } else if (mode == 14u) {
+        // params[0] = shutter, samples. aux RG = velocity, px/frame.
+        float shutter = params[0].x;
+        int samples = int(params[0].y);
+        float2 velocity = load_clamp(aux, p, aux_size).rg * shutter;
+        float4 sum = float4(0.0);
+        for (int i = 0; i < 64; i++) {
+            if (i >= samples) { continue; }
+            float t = samples <= 1 ? 0.0 : float(i) / float(samples - 1) - 0.5;
+            float2 sample_uv = uv + velocity * t / float2(size);
+            sum += sample_bilinear(src, sample_uv, src_size);
+        }
+        result = sum / float(samples);
+        result.a = center.a;
     }
     dst[id.xy] = result;
 }

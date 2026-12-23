@@ -62,6 +62,27 @@ pub enum Effect {
     /// 3D LUT, `size^3` RGB entries, red fastest. Sampled trilinearly
     /// over the clamped 0..1 input range.
     Lut3d { size: u32, data: Vec<[f32; 3]> },
+    /// Depth of field (Phase 6, item 13): gather bokeh over a disc
+    /// (or a polygon when `blades >= 3`) whose radius follows the
+    /// circle of confusion from `depth` (R channel, same units as
+    /// `focus_depth`). `aperture` scales the `CoC`: radius in pixels is
+    /// `aperture * |depth - focus| / max(depth, eps)`, clamped to
+    /// `max_radius`. In-focus pixels are unchanged.
+    DepthOfField {
+        depth: Texture,
+        focus_depth: f32,
+        aperture: f32,
+        max_radius: f32,
+        blades: u32,
+    },
+    /// Motion blur (Phase 6, item 13): gather along `velocity`
+    /// (RG channels, pixels per frame) over `shutter` of a frame
+    /// (1.0 = full-frame exposure), `samples` taps.
+    MotionBlur {
+        velocity: Texture,
+        shutter: f32,
+        samples: u32,
+    },
 }
 
 fn finite(values: &[f32]) -> bool {
@@ -132,6 +153,23 @@ impl Effect {
                     && data.len() == (*size as usize).pow(3)
                     && data.iter().all(|c| finite(c))
             }
+            Self::DepthOfField {
+                focus_depth,
+                aperture,
+                max_radius,
+                blades,
+                ..
+            } => {
+                finite(&[*focus_depth, *aperture, *max_radius])
+                    && *focus_depth > 0.0
+                    && *aperture >= 0.0
+                    && *max_radius >= 0.0
+                    && *max_radius <= 128.0
+                    && (*blades == 0 || (3..=12).contains(blades))
+            }
+            Self::MotionBlur {
+                shutter, samples, ..
+            } => shutter.is_finite() && (0.0..=4.0).contains(shutter) && (1..=64).contains(samples),
         };
         if ok {
             Ok(())
@@ -211,6 +249,13 @@ pub fn lut_sample(data: &[[f32; 3]], size: u32, rgb: [f32; 3]) -> [f32; 3] {
     out
 }
 
+/// CPU reference: circle-of-confusion radius in pixels (matches the
+/// shader). Zero at the focus depth.
+#[must_use]
+pub fn coc_radius(depth: f32, focus_depth: f32, aperture: f32, max_radius: f32) -> f32 {
+    (aperture * (depth - focus_depth).abs() / depth.max(1e-6)).min(max_radius)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +276,9 @@ mod tests {
             assert!((a - b).abs() < 1e-6);
         }
         assert_eq!(bloom_extract([0.1; 3], 1.0, 0.5), [0.0; 3]);
+        assert_eq!(coc_radius(10.0, 10.0, 50.0, 32.0), 0.0);
+        assert!((coc_radius(20.0, 10.0, 50.0, 32.0) - 25.0).abs() < 1e-6);
+        assert_eq!(coc_radius(1000.0, 10.0, 50.0, 32.0), 32.0);
     }
 
     #[test]

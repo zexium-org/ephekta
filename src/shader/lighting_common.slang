@@ -83,9 +83,11 @@ float analytic_shadow(Scattered<float4> quads, uint quad_count, uint self_index,
 }
 
 float3 shade_pixel(Scattered<float4> quads, uint quad_index,
+                   uint quad_count,
                    Scattered<float4> lights, uint light_count,
                    float shadow[8], float3 point, float3 normal,
                    float3 background, float3 ambient, float3 environment,
+                   float gi_strength,
                    float2 pixel, uint2 size) {
     float3 albedo = quad_albedo(quads, quad_index);
     float metalness = quad_metalness(quads, quad_index);
@@ -114,6 +116,35 @@ float3 shade_pixel(Scattered<float4> quads, uint quad_index,
         float3 diffuse = albedo * (1.0 - metalness) * ndl;
         color += (diffuse + fresnel * specular) * lc.rgb * lc.w
             * attenuation * shadow[i];
+    }
+    // Hybrid GI: emissive quads as area lights (form factor +
+    // analytic occlusion toward the emitter center). Mirrors
+    // lighting::reference_gi.
+    if (gi_strength > 0.0) {
+        float3 gi = float3(0.0);
+        for (uint j = 0u; j < quad_count; j++) {
+            if (j == quad_index || quad_opacity(quads, j) <= 0.0) { continue; }
+            float3 emissive = quad_emissive(quads, j);
+            if (emissive.r <= 0.0 && emissive.g <= 0.0 && emissive.b <= 0.0) {
+                continue;
+            }
+            float3 delta = quad_center(quads, j) - point;
+            float dist = max(length(delta), 1e-6);
+            float3 dir = delta / dist;
+            float cos_receiver = clamp(dot(normal, dir), 0.0, 1.0);
+            float cos_emitter = clamp(dot(quad_normal(quads, j), -dir), 0.0, 1.0);
+            if (cos_receiver <= 0.0 || cos_emitter <= 0.0) { continue; }
+            if (analytic_occluded(quads, quad_count, quad_index, point, dir,
+                                  dist * 0.99)) {
+                continue;
+            }
+            float2 half_size = quad_half(quads, j);
+            float area = 4.0 * half_size.x * half_size.y;
+            float form = area * cos_receiver * cos_emitter
+                / (dist * dist + area);
+            gi += emissive * form;
+        }
+        color += albedo * (1.0 - metalness) * gi * gi_strength;
     }
     // Reflection: environment tinted by fresnel, blurred toward the
     // background color as roughness grows (no env texture in Phase 5).
