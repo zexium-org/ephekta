@@ -27,3 +27,5 @@ rustc-ice-*.txt
 # Added by cargo
 
 /target
+
+/Cargo.lock

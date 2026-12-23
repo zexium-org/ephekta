@@ -2,5 +2,30 @@
 name = "ephekta"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
+description = "描画・合成・エフェクト層 (Zexium と ngpu の間)"
+license = "MPL-2.0"
+repository = "https://github.com/zexium-org/ephekta"
+keywords = ["gpu", "compositing", "video", "ngpu"]
+categories = ["graphics", "multimedia::video"]
 
 [dependencies]
+# ngpu は常に最新 (main)。rev pin しない。Cargo.lock も gitignore。
+ngpu = { git = "https://github.com/zexium-org/ngpu" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+allow_attributes = "warn"
+string_slice = "warn"
+unreachable = "warn"
+indexing_slicing = "warn"
+# ngpu の推移的依存で複数版が混ざる。こちらでは解消できない。
+multiple_crate_versions = "allow"
