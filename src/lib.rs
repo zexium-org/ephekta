@@ -5,18 +5,23 @@
 //! presentation, and encoding belong to the caller (Zexium).
 //! Compositing happens in a linear working space (`Rgba16Float`).
 //!
-//! Phase 1: one-frame vertical slice — NV12/YUV420P/P010 and RGBA input,
+//! Phase 1: one-frame vertical slice; Phase 2: zero-copy import (see [`import`]) — NV12/YUV420P/P010 and RGBA input,
 //! BT.601/709/2020 conversion, linear blending, ACES/AgX tone mapping,
 //! sRGB/PQ/HLG output. See [`reference`] for the CPU mirror of the math.
 
 mod color;
 mod graph;
+pub mod import;
 pub mod reference;
 
 pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
 pub use graph::{Graph, Pass};
+pub use import::{ImportedFrame, ImportedTexture};
 pub use ngpu;
 pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
+pub use ngpu::api::{
+    DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle,
+};
 
 use std::fmt;
 use std::time::Duration;
@@ -331,6 +336,48 @@ impl Frame<'_> {
         self.layers.push(record);
         self.graph.push(Pass::Composite);
         Ok(())
+    }
+
+    /// Composite an imported frame with its stored color metadata.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::layer`].
+    pub fn imported_layer(
+        &mut self,
+        imported: &ImportedFrame,
+        transform: Transform,
+        blend: Blend,
+        opacity: f32,
+    ) -> Result<()> {
+        self.layer(
+            LayerSource::Video(imported.frame()),
+            imported.meta(),
+            transform,
+            blend,
+            opacity,
+        )
+    }
+
+    /// Composite an imported RGBA texture with its stored metadata.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::layer`].
+    pub fn imported_texture_layer(
+        &mut self,
+        imported: &ImportedTexture,
+        transform: Transform,
+        blend: Blend,
+        opacity: f32,
+    ) -> Result<()> {
+        self.layer(
+            LayerSource::Rgba(imported.texture()),
+            imported.meta(),
+            transform,
+            blend,
+            opacity,
+        )
     }
 
     #[must_use]
