@@ -207,3 +207,76 @@ fn import_rejects_bogus_dma_buf_gracefully() {
     );
     assert!(result.is_err(), "bogus dma-buf must not import");
 }
+
+#[test]
+fn sdf_circle_and_oit_order_independence() {
+    use ephekta::{Instance, Shape};
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let render = |fx: &mut Ephekta, instances: &[Instance]| {
+        let mut frame = fx.begin(linear_desc([64, 64])).expect("begin");
+        frame.instances(instances, None).expect("instances");
+        let out = frame.finish().expect("finish");
+        out.read_pixels(fx).expect("readback")
+    };
+    // Opaque red ellipse: center red, corner transparent.
+    let pixels = render(
+        &mut fx,
+        &[Instance::shape(
+            Shape::Ellipse,
+            [32.0, 32.0],
+            [16.0, 16.0],
+            [1.0, 0.0, 0.0, 1.0],
+        )],
+    );
+    let center = pixels[32 * 64 + 32];
+    assert!(center[0] > 0.9 && center[3] > 0.9, "{center:?}");
+    assert_eq!(pixels[0], [0.0, 0.0, 0.0, 0.0]);
+    // Overlapping translucent shapes: order must not matter (OIT).
+    let a = Instance::shape(
+        Shape::RoundedRect,
+        [28.0, 32.0],
+        [16.0, 16.0],
+        [1.0, 0.0, 0.0, 0.5],
+    );
+    let b = Instance::shape(
+        Shape::RoundedRect,
+        [36.0, 32.0],
+        [16.0, 16.0],
+        [0.0, 0.0, 1.0, 0.5],
+    );
+    let forward = render(&mut fx, &[a, b]);
+    let reverse = render(&mut fx, &[b, a]);
+    for (x, y) in forward.iter().zip(&reverse) {
+        for i in 0..4 {
+            assert!((x[i] - y[i]).abs() < 2e-3, "{x:?} vs {y:?}");
+        }
+    }
+    let overlap = forward[32 * 64 + 32];
+    assert!(overlap[0] > 0.2 && overlap[2] > 0.2, "{overlap:?}");
+}
+
+#[test]
+fn hundred_thousand_instances() {
+    use ephekta::{Instance, Shape};
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    #[expect(clippy::cast_precision_loss)]
+    let instances: Vec<Instance> = (0..100_000u32)
+        .map(|i| {
+            Instance::shape(
+                Shape::Ellipse,
+                [(i % 320) as f32 * 2.0, (i / 320) as f32 * 2.0],
+                [1.0, 1.0],
+                [0.5, 0.5, 0.5, 0.5],
+            )
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let mut frame = fx.begin(linear_desc([640, 640])).expect("begin");
+    frame.instances(&instances, None).expect("instances");
+    let out = frame.finish().expect("finish");
+    eprintln!("100k instances record+finish: {:?}", start.elapsed());
+    let pixels = out.read_pixels(&fx).expect("readback");
+    assert!(pixels.iter().any(|p| p[3] > 0.0));
+}
