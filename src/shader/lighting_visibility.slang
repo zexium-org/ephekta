@@ -2,7 +2,7 @@
 
 [ngpu_compute]
 [numthreads(16, 16, 1)]
-void cs_visibility(DirectSpatial<float4> vis, Scattered<float4> quads,
+void cs_main(DirectSpatial<float4> vis, Scattered<float4> quads,
                    uint width, uint height, uint quad_count, ThreadId id) {
     if (id.x >= width || id.y >= height) { return; }
     float2 pos = float2(float(id.x) + 0.5, float(id.y) + 0.5);

@@ -2,7 +2,7 @@
 
 [ngpu_compute]
 [numthreads(16, 16, 1)]
-void cs_atrous(DirectSpatial<float4> dst, Interpolated<float4> src,
+void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
                Interpolated<float4> vis,
                uint width, uint height, uint step, ThreadId id) {
     if (id.x >= width || id.y >= height) { return; }
