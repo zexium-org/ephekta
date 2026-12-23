@@ -2,7 +2,7 @@
 
 [ngpu_compute]
 [numthreads(16, 16, 1)]
-void cs_temporal(DirectSpatial<float4> dst, Interpolated<float4> current,
+void cs_main(DirectSpatial<float4> dst, Interpolated<float4> current,
                  Interpolated<float4> history, Interpolated<float4> vis,
                  Interpolated<float4> history_vis,
                  uint width, uint height, uint alpha_bits, ThreadId id) {

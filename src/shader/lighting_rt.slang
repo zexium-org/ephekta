@@ -30,7 +30,7 @@ float rt_shadow(Accel scene, Scattered<float4> lights, uint light_index,
 
 [ngpu_compute]
 [numthreads(16, 16, 1)]
-void cs_shade_rt(Accel scene, DirectSpatial<float4> dst,
+void cs_main(Accel scene, DirectSpatial<float4> dst,
                  Interpolated<float4> vis, Interpolated<float4> working,
                  Scattered<float4> quads, Scattered<float4> lights,
                  Scattered<float4> params,
