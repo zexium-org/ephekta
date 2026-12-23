@@ -13,6 +13,7 @@ mod color;
 pub mod geometry;
 mod graph;
 pub mod import;
+pub mod post;
 pub mod reference;
 
 pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
@@ -24,6 +25,7 @@ pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 pub use ngpu::api::{
     DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle,
 };
+pub use post::Effect;
 
 use std::fmt;
 use std::time::Duration;
@@ -49,6 +51,8 @@ pub enum Error {
     InvalidLayer(&'static str),
     /// Invalid instance parameters.
     InvalidInstance,
+    /// Invalid post effect parameters.
+    InvalidEffect,
 }
 
 impl fmt::Display for Error {
@@ -59,6 +63,7 @@ impl fmt::Display for Error {
             Self::MissingBindlessId(label) => write!(f, "no bindless id for {label}"),
             Self::InvalidLayer(what) => write!(f, "invalid layer: {what}"),
             Self::InvalidInstance => write!(f, "invalid instance parameters"),
+            Self::InvalidEffect => write!(f, "invalid post effect parameters"),
         }
     }
 }
@@ -187,6 +192,7 @@ pub struct Ephekta {
     geom_bin_fill: ComputePipeline,
     geom_raster: ComputePipeline,
     geom_resolve: ComputePipeline,
+    post: ComputePipeline,
 }
 
 fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
@@ -268,6 +274,7 @@ impl Ephekta {
                 "ephekta-geom-resolve",
                 include_str!("shader/geom_resolve.slang"),
             )?,
+            post: pipeline(device, "ephekta-post", include_str!("shader/post.slang"))?,
         })
     }
 
@@ -288,6 +295,7 @@ impl Ephekta {
             graph,
             layers: Vec::new(),
             batches: Vec::new(),
+            effects: Vec::new(),
         })
     }
 }
@@ -299,6 +307,7 @@ pub struct Frame<'a> {
     graph: Graph,
     layers: Vec<LayerRecord>,
     batches: Vec<geometry::InstanceBatch>,
+    effects: Vec<Effect>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -447,6 +456,274 @@ impl Frame<'_> {
         });
         self.graph.push(Pass::Geometry);
         Ok(())
+    }
+
+    /// Record a post effect. Applied after layers and geometry, in
+    /// recording order, before output conversion.
+    ///
+    /// # Errors
+    ///
+    /// Invalid effect parameters.
+    pub fn effect(&mut self, effect: Effect) -> Result<()> {
+        effect.validate()?;
+        self.effects.push(effect);
+        self.graph.push(Pass::Post);
+        Ok(())
+    }
+
+    fn acquire_sized(&self, label: &'static str, size: [u32; 2]) -> Result<PooledTexture> {
+        Ok(self.fx.pool.acquire(&TextureDesc {
+            label: Some(label),
+            width: size[0].max(1),
+            height: size[1].max(1),
+            format: TextureFormat::Rgba16Float,
+            kind: TextureKind::DirectInterpolated,
+            flags: TextureFlags::COPY_SRC,
+            mip_levels: 1,
+        })?)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn encode_post_pass(
+        &self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        dst: &PooledTexture,
+        dst_size: [u32; 2],
+        src: &Texture,
+        aux: &Texture,
+        params: &[[f32; 4]],
+        lut_data: &[[f32; 3]],
+        mode: u32,
+    ) -> Result<()> {
+        let params_buf =
+            self.storage_buffer("ephekta-post-params", (params.len().max(1) * 16) as u64, 16)?;
+        let mut raw = Vec::with_capacity(params.len() * 16);
+        for lane in params {
+            for v in lane {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if raw.is_empty() {
+            raw.resize(16, 0);
+        }
+        self.fx.queue.write_buffer(&params_buf, 0, &raw)?;
+        let lut_buf =
+            self.storage_buffer("ephekta-post-lut", (lut_data.len().max(1) * 16) as u64, 16)?;
+        let mut raw = Vec::with_capacity(lut_data.len() * 16);
+        for c in lut_data {
+            for v in [c[0], c[1], c[2], 1.0] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if raw.is_empty() {
+            raw.resize(16, 0);
+        }
+        self.fx.queue.write_buffer(&lut_buf, 0, &raw)?;
+        let dst_id = dst
+            .texture()
+            .bindless_id(ResourceAccess::Write, 0)
+            .ok_or(Error::MissingBindlessId("post dst"))?;
+        let src_id = src
+            .bindless_id(ResourceAccess::Read, 0)
+            .ok_or(Error::MissingBindlessId("post src"))?;
+        let aux_id = aux
+            .bindless_id(ResourceAccess::Read, 0)
+            .ok_or(Error::MissingBindlessId("post aux"))?;
+        let mut pass = encoder.begin_compute_pass(Some("ephekta-post"));
+        pass.set_pipeline(&self.fx.post);
+        pass.set_bindings(
+            &[
+                dst_id,
+                src_id,
+                aux_id,
+                Self::buffer_id(&params_buf, ResourceAccess::Read, "post params")?,
+                Self::buffer_id(&lut_buf, ResourceAccess::Read, "post lut")?,
+            ],
+            &[
+                dst_size[0],
+                dst_size[1],
+                src.width(),
+                src.height(),
+                aux.width(),
+                aux.height(),
+                mode,
+            ],
+        );
+        pass.declare_uses(&[
+            ResourceUse::texture(dst.texture(), Access::WRITE),
+            ResourceUse::texture(src, Access::READ | Access::SAMPLED),
+            ResourceUse::texture(aux, Access::READ | Access::SAMPLED),
+            ResourceUse::buffer(&params_buf, Access::READ),
+            ResourceUse::buffer(&lut_buf, Access::READ),
+        ]);
+        pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::needless_pass_by_value
+    )]
+    fn apply_effect(
+        &self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: PooledTexture,
+        effect: &Effect,
+    ) -> Result<PooledTexture> {
+        let size = self.desc.size;
+        let mut simple =
+            |mode: u32, params: &[[f32; 4]], aux: Option<&Texture>, lut: &[[f32; 3]]| {
+                let dst = self.acquire("ephekta-post")?;
+                self.encode_post_pass(
+                    encoder,
+                    &dst,
+                    size,
+                    working.texture(),
+                    aux.unwrap_or_else(|| working.texture()),
+                    params,
+                    lut,
+                    mode,
+                )?;
+                Ok(dst)
+            };
+        match effect {
+            Effect::GaussianBlur { sigma } => {
+                let tmp = simple(0, &[[*sigma, 0.0, 0.0, 0.0]], None, &[])?;
+                let dst = self.acquire("ephekta-post")?;
+                self.encode_post_pass(
+                    encoder,
+                    &dst,
+                    size,
+                    tmp.texture(),
+                    tmp.texture(),
+                    &[[*sigma, 0.0, 0.0, 0.0]],
+                    &[],
+                    1,
+                )?;
+                Ok(dst)
+            }
+            Effect::RadialBlur {
+                center,
+                strength,
+                samples,
+            } => simple(
+                2,
+                &[[center[0], center[1], *strength, *samples as f32]],
+                None,
+                &[],
+            ),
+            Effect::DirectionalBlur {
+                angle,
+                length,
+                samples,
+            } => simple(
+                3,
+                &[[angle.cos(), angle.sin(), *length, *samples as f32]],
+                None,
+                &[],
+            ),
+            Effect::ChromaticAberration { amount } => {
+                simple(4, &[[*amount, 0.0, 0.0, 0.0]], None, &[])
+            }
+            Effect::Displacement { map, scale } => {
+                simple(5, &[[*scale, 0.0, 0.0, 0.0]], Some(map), &[])
+            }
+            Effect::Grade {
+                lift,
+                gamma,
+                gain,
+                saturation,
+            } => simple(
+                6,
+                &[
+                    [lift[0], lift[1], lift[2], 0.0],
+                    [gamma[0], gamma[1], gamma[2], 0.0],
+                    [gain[0], gain[1], gain[2], 0.0],
+                    [*saturation, 0.0, 0.0, 0.0],
+                ],
+                None,
+                &[],
+            ),
+            Effect::Curves { rgb } => simple(7, rgb, None, &[]),
+            Effect::Hsl {
+                hue_shift,
+                saturation,
+                lightness,
+                hue_center,
+                hue_width,
+            } => simple(
+                8,
+                &[
+                    [*hue_shift, *saturation, *lightness, 0.0],
+                    [*hue_center, *hue_width, 0.0, 0.0],
+                ],
+                None,
+                &[],
+            ),
+            Effect::Lut3d {
+                size: lut_size,
+                data,
+            } => simple(9, &[[*lut_size as f32, 0.0, 0.0, 0.0]], None, data),
+            Effect::Bloom {
+                threshold,
+                knee,
+                strength,
+                levels,
+            } => {
+                let extract = simple(10, &[[*threshold, *knee, 0.0, 0.0]], None, &[])?;
+                let mut chain: Vec<(PooledTexture, [u32; 2])> = vec![(extract, size)];
+                let mut cur_size = size;
+                for _ in 0..*levels {
+                    let next = [cur_size[0].div_ceil(2), cur_size[1].div_ceil(2)];
+                    if next == [1, 1] && cur_size == [1, 1] {
+                        break;
+                    }
+                    let dst = self.acquire_sized("ephekta-bloom-down", next)?;
+                    let (prev, _) = chain.last().ok_or(Error::InvalidEffect)?;
+                    self.encode_post_pass(
+                        encoder,
+                        &dst,
+                        next,
+                        prev.texture(),
+                        prev.texture(),
+                        &[[0.0; 4]],
+                        &[],
+                        11,
+                    )?;
+                    chain.push((dst, next));
+                    cur_size = next;
+                }
+                // Upsample-accumulate from the smallest level upward.
+                let mut acc = chain.pop().ok_or(Error::InvalidEffect)?;
+                while let Some((level, level_size)) = chain.pop() {
+                    let dst = self.acquire_sized("ephekta-bloom-up", level_size)?;
+                    self.encode_post_pass(
+                        encoder,
+                        &dst,
+                        level_size,
+                        level.texture(),
+                        acc.0.texture(),
+                        &[[1.0, 0.0, 0.0, 0.0]],
+                        &[],
+                        12,
+                    )?;
+                    acc = (dst, level_size);
+                }
+                let dst = self.acquire("ephekta-post")?;
+                self.encode_post_pass(
+                    encoder,
+                    &dst,
+                    size,
+                    working.texture(),
+                    acc.0.texture(),
+                    &[[*strength, 0.0, 0.0, 0.0]],
+                    &[],
+                    12,
+                )?;
+                Ok(dst)
+            }
+        }
     }
 
     #[must_use]
@@ -697,14 +974,10 @@ impl Frame<'_> {
     /// Pool exhaustion, missing bindless id, or submit failure.
     pub fn finish(mut self) -> Result<OutputFrame> {
         let [w, h] = self.desc.size;
-        let working = self.acquire("ephekta-working")?;
+        let mut working = self.acquire("ephekta-working")?;
         let working_id = working
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
-            .ok_or(Error::MissingBindlessId("working"))?;
-        let working_read_id = working
-            .texture()
-            .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
         let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
@@ -769,6 +1042,14 @@ impl Frame<'_> {
         for batch in std::mem::take(&mut self.batches) {
             self.encode_geometry(&mut encoder, &working, &batch)?;
         }
+
+        for effect in std::mem::take(&mut self.effects) {
+            working = self.apply_effect(&mut encoder, working, &effect)?;
+        }
+        let working_read_id = working
+            .texture()
+            .bindless_id(ResourceAccess::Read, 0)
+            .ok_or(Error::MissingBindlessId("working"))?;
 
         if matches!(self.desc.output, Output::Linear) {
             let index = self.fx.queue.submit([encoder.finish()?])?;
