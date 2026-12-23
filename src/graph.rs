@@ -8,6 +8,7 @@ pub enum Pass {
     Clear,
     Composite,
     Geometry,
+    Post,
     Output,
 }
 
