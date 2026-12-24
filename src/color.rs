@@ -76,6 +76,31 @@ impl ColorMeta {
         }
     }
 
+    /// Full-range BT.2020 RGB with PQ transfer, as written by the HDR
+    /// output pass. Unlike [`Self::bt2020_pq_limited`] (a YCbCr video
+    /// signal), this describes RGB texels, so the matrix is `Identity`.
+    #[must_use]
+    pub const fn bt2020_pq_full() -> Self {
+        Self {
+            primaries: Primaries::Bt2020,
+            transfer: Transfer::Pq,
+            range: Range::Full,
+            matrix: Matrix::Identity,
+        }
+    }
+
+    /// Full-range BT.2020 RGB with HLG transfer, as written by the HDR
+    /// output pass.
+    #[must_use]
+    pub const fn bt2020_hlg_full() -> Self {
+        Self {
+            primaries: Primaries::Bt2020,
+            transfer: Transfer::Hlg,
+            range: Range::Full,
+            matrix: Matrix::Identity,
+        }
+    }
+
     #[must_use]
     pub const fn srgb_full() -> Self {
         Self {
@@ -137,13 +162,10 @@ impl Output {
     pub const fn meta(self, working: WorkingSpace) -> ColorMeta {
         match self {
             Self::SdrSrgb => ColorMeta::srgb_full(),
-            Self::HdrPq => ColorMeta::bt2020_pq_limited(),
-            Self::HdrHlg => ColorMeta {
-                primaries: Primaries::Bt2020,
-                transfer: Transfer::Hlg,
-                range: Range::Limited,
-                matrix: Matrix::Bt2020Ncl,
-            },
+            // The output pass writes full-range RGB texels, not a
+            // limited-range YCbCr signal; the metadata must say so.
+            Self::HdrPq => ColorMeta::bt2020_pq_full(),
+            Self::HdrHlg => ColorMeta::bt2020_hlg_full(),
             Self::Linear => working.meta(),
         }
     }
@@ -153,11 +175,28 @@ impl Output {
 /// Ignored for [`Output::Linear`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ToneMap {
-    /// ACES fitted (Stephen Hill).
+    /// Chosen from the output: ACES for SDR, none for HDR/Linear.
+    /// HDR outputs carry scene values, so a filmic curve is not
+    /// applied unless explicitly requested.
     #[default]
+    Auto,
+    /// ACES fitted (Stephen Hill).
     Aces,
     /// `AgX` approximation (sigmoid on log2 exposure).
     AgX,
     /// No tone mapping; values are clamped at encode time.
     None,
+}
+
+impl ToneMap {
+    /// Resolve [`Self::Auto`] against an output target. Explicit
+    /// operators pass through unchanged.
+    #[must_use]
+    pub const fn resolve(self, output: Output) -> Self {
+        match (self, output) {
+            (Self::Auto, Output::SdrSrgb) => Self::Aces,
+            (Self::Auto, _) => Self::None,
+            (explicit, _) => explicit,
+        }
+    }
 }

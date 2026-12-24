@@ -186,10 +186,12 @@ pub fn blend(dst: [f32; 4], src: [f32; 4], mode: Blend, opacity: f32) -> [f32; 4
 }
 
 /// Tone map linear RGB. Input 1.0 is diffuse white.
+/// [`ToneMap::Auto`] has no output to resolve against here and acts
+/// as [`ToneMap::None`]; [`encode`] resolves it first.
 #[must_use]
 pub fn tone_map(rgb: [f32; 3], op: ToneMap) -> [f32; 3] {
     match op {
-        ToneMap::None => rgb,
+        ToneMap::Auto | ToneMap::None => rgb,
         ToneMap::Aces => {
             // ACES fitted (Stephen Hill): input/output matrices + RRT/ODT fit.
             let x = mul(
@@ -257,6 +259,7 @@ pub fn tone_map(rgb: [f32; 3], op: ToneMap) -> [f32; 3] {
 /// to 1000 nits for PQ; HLG treats it as scene white.
 #[must_use]
 pub fn encode(rgb: [f32; 3], working: WorkingSpace, output: Output, op: ToneMap) -> [f32; 3] {
+    let op = op.resolve(output);
     match output {
         Output::Linear => rgb,
         Output::SdrSrgb => {
@@ -426,6 +429,22 @@ mod tests {
         close(encoded, [0.7518, 0.7518, 0.7518], 1e-3);
         let back = to_linear(encoded, Transfer::Pq);
         close(back, [0.1, 0.1, 0.1], 1e-4);
+    }
+
+    #[test]
+    fn encode_auto_tone_map_matches_output() {
+        let rgb = [0.8, 0.4, 0.2];
+        for (output, explicit) in [
+            (Output::SdrSrgb, ToneMap::Aces),
+            (Output::HdrPq, ToneMap::None),
+            (Output::HdrHlg, ToneMap::None),
+        ] {
+            assert_eq!(
+                encode(rgb, WorkingSpace::Linear709, output, ToneMap::Auto),
+                encode(rgb, WorkingSpace::Linear709, output, explicit),
+                "{output:?}"
+            );
+        }
     }
 
     #[test]
