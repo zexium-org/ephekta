@@ -3,8 +3,8 @@
 [ngpu_compute]
 [numthreads(16, 16, 1)]
 void cs_main(DirectSpatial<float4> dst, Interpolated<float4> vis,
-              Interpolated<float4> working, Scattered<float4> quads,
-              Scattered<float4> lights, Scattered<float4> params,
+              Interpolated<float4> working, BufRO<float4> quads,
+              BufRO<float4> lights, BufRO<float4> params,
               uint width, uint height, uint quad_count, uint light_count,
               uint samples, ThreadId id) {
     if (id.x >= width || id.y >= height) { return; }

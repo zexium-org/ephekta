@@ -95,7 +95,7 @@ void cs_main(DirectSpatial<float4> dst,
              Interpolated<float4> plane0,
              Interpolated<float4> plane1,
              Interpolated<float4> plane2,
-             Scattered<uint> params,
+             BufRO<uint> params,
              ThreadId id) {
     uint width = params[0];
     uint height = params[1];

@@ -27,7 +27,7 @@ float sd_capsule(float2 p, float2 half_size) {
 [ngpu_compute]
 [numthreads(16, 16, 1)]
 void cs_main(DirectSpatial<float4> accum, DirectSpatial<float4> reveal,
-             Scattered<float4> instances,
+             BufRO<float4> instances,
              Scattered<Interlocked<uint>> tile_count, Scattered<uint> tile_start,
              Scattered<uint> tile_list, Interpolated<float4> atlas,
              uint width, uint height, uint capacity, uint atlas_width, uint atlas_height, ThreadId id) {

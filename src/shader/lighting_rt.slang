@@ -3,7 +3,7 @@
 // Only compiled when the adapter reports RAY_QUERY and the caller
 // opted in (ShadowMode::RayQuery); see lighting.rs module docs.
 
-float rt_shadow(Accel scene, Scattered<float4> lights, uint light_index,
+float rt_shadow(Accel scene, BufRO<float4> lights, uint light_index,
                 float3 point, float3 normal, uint samples) {
     float3 to_light;
     float dist;
@@ -32,8 +32,8 @@ float rt_shadow(Accel scene, Scattered<float4> lights, uint light_index,
 [numthreads(16, 16, 1)]
 void cs_main(Accel scene, DirectSpatial<float4> dst,
                  Interpolated<float4> vis, Interpolated<float4> working,
-                 Scattered<float4> quads, Scattered<float4> lights,
-                 Scattered<float4> params,
+                 BufRO<float4> quads, BufRO<float4> lights,
+                 BufRO<float4> params,
                  uint width, uint height, uint quad_count, uint light_count,
                  uint samples, ThreadId id) {
     if (id.x >= width || id.y >= height) { return; }

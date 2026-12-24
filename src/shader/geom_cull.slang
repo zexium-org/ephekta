@@ -1,7 +1,7 @@
 // Frustum (viewport) culling + compaction.
 [ngpu_compute]
 [numthreads(64, 1, 1)]
-void cs_main(Scattered<float4> instances, Scattered<uint> visible,
+void cs_main(BufRO<float4> instances, Scattered<uint> visible,
              Scattered<Interlocked<uint>> counter,
              uint count, uint width, uint height, ThreadId id) {
     if (id.x >= count) { return; }

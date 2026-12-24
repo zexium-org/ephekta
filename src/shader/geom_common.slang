@@ -7,13 +7,13 @@ import ngpu_std;
 
 static const uint TILE = 16u;
 
-float instance_radius(Scattered<float4> instances, uint i) {
+float instance_radius(BufRO<float4> instances, uint i) {
     float2 half_size = instances[i * 5u].zw;
     float outline = instances[i * 5u + 4u].w;
     return length(half_size) + outline + 2.0;
 }
 
-void tile_range(Scattered<float4> instances, uint i, uint width, uint height,
+void tile_range(BufRO<float4> instances, uint i, uint width, uint height,
                 out int2 lo, out int2 hi) {
     float2 center = instances[i * 5u].xy;
     float r = instance_radius(instances, i);
