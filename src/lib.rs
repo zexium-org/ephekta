@@ -67,6 +67,9 @@ pub enum Error {
     RayQueryUnsupported,
     /// Invalid TAA / upscale parameters.
     InvalidTemporal,
+    /// Output target texture cannot receive the finished frame:
+    /// wrong size, unsupported format, or no storage-write view.
+    InvalidOutputTarget(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -83,6 +86,9 @@ impl fmt::Display for Error {
                 write!(f, "adapter does not support ray query")
             }
             Self::InvalidTemporal => write!(f, "invalid temporal parameters"),
+            Self::InvalidOutputTarget(what) => {
+                write!(f, "invalid output target: {what}")
+            }
         }
     }
 }
@@ -1421,43 +1427,55 @@ impl Frame<'_> {
         working_read_id: ngpu::api::BindlessId,
         size: [u32; 2],
     ) -> Result<PooledTexture> {
+        let out = self.acquire_sized("ephekta-output", size)?;
+        self.encode_output_to(encoder, working, working_read_id, out.texture(), size)?;
+        Ok(out)
+    }
+
+    /// Output conversion pass into a caller-owned texture. Also used
+    /// for `Output::Linear` (shader code 3, passthrough) when the
+    /// destination is not the pooled working texture itself.
+    fn encode_output_to(
+        &mut self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: &PooledTexture,
+        working_read_id: ngpu::api::BindlessId,
+        target: &Texture,
+        size: [u32; 2],
+    ) -> Result<()> {
         let [w, h] = size;
         self.graph.push(Pass::Output);
-        let out = self.acquire_sized("ephekta-output", size)?;
-        let out_id = out
-            .texture()
+        let out_id = target
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("output"))?;
-        {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-output"));
-            pass.set_pipeline(&self.fx.output);
-            let words = [
-                w,
-                h,
-                match self.desc.output {
-                    Output::SdrSrgb => 0,
-                    Output::HdrPq => 1,
-                    Output::HdrHlg => 2,
-                    Output::Linear => 3,
-                },
-                match self.desc.tone_map.resolve(self.desc.output) {
-                    ToneMap::Aces => 0,
-                    ToneMap::AgX => 1,
-                    ToneMap::Auto | ToneMap::None => 2,
-                },
-                match self.desc.working {
-                    WorkingSpace::Linear709 => 0,
-                    WorkingSpace::Linear2020 => 1,
-                },
-            ];
-            pass.set_bindings(&[out_id, working_read_id], &words);
-            pass.declare_uses(&[
-                ResourceUse::texture(out.texture(), Access::WRITE),
-                ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
-            ]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        Ok(out)
+        let mut pass = encoder.begin_compute_pass(Some("ephekta-output"));
+        pass.set_pipeline(&self.fx.output);
+        let words = [
+            w,
+            h,
+            match self.desc.output {
+                Output::SdrSrgb => 0,
+                Output::HdrPq => 1,
+                Output::HdrHlg => 2,
+                Output::Linear => 3,
+            },
+            match self.desc.tone_map.resolve(self.desc.output) {
+                ToneMap::Aces => 0,
+                ToneMap::AgX => 1,
+                ToneMap::Auto | ToneMap::None => 2,
+            },
+            match self.desc.working {
+                WorkingSpace::Linear709 => 0,
+                WorkingSpace::Linear2020 => 1,
+            },
+        ];
+        pass.set_bindings(&[out_id, working_read_id], &words);
+        pass.declare_uses(&[
+            ResourceUse::texture(target, Access::WRITE),
+            ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
+        ]);
+        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        Ok(())
     }
 
     fn storage_buffer(
@@ -1637,6 +1655,12 @@ impl Frame<'_> {
         Ok(())
     }
 
+    /// Size of the finished frame: the upscale target when recorded,
+    /// otherwise the frame size.
+    fn final_size(&self) -> [u32; 2] {
+        self.upscale.map_or(self.desc.size, |o| o.target)
+    }
+
     /// Finish the frame: clear, composite layers in order, convert to the
     /// output space, submit, and return the output texture with its
     /// metadata and completion fence. This does **not** wait for the GPU:
@@ -1647,13 +1671,81 @@ impl Frame<'_> {
     /// the texture to another queue, device, or external consumer, wait
     /// on [`OutputFrame::fence`] ([`OutputFrame::wait_timeout`]) or poll
     /// [`OutputFrame::is_complete`]. Use [`Frame::finish_and_wait`] for
-    /// the old synchronous behavior.
+    /// the synchronous behavior, or [`Frame::finish_to`] to write into a
+    /// caller-owned texture instead of the pooled output.
     ///
     /// # Errors
     ///
     /// Pool exhaustion, missing bindless id, or submit failure.
+    pub fn finish(self) -> Result<OutputFrame> {
+        let finished = self.finish_impl(None)?;
+        // finish_impl without a target always returns the pooled
+        // output texture; the error arm is unreachable by construction.
+        finished.texture.map_or_else(
+            || Err(Error::MissingBindlessId("output")),
+            |texture| {
+                Ok(OutputFrame {
+                    texture,
+                    size: finished.size,
+                    meta: finished.meta,
+                    fence: finished.fence,
+                })
+            },
+        )
+    }
+
+    /// Finish the frame into a caller-owned `target` texture (for
+    /// example a present/swapchain-adjacent texture or an encoder
+    /// input), submit, and return the output color metadata with the
+    /// completion fence. Like [`Frame::finish`] this does **not** wait
+    /// for the GPU: work submitted later on the same queue is ordered
+    /// after this frame, but before handing `target` to another queue,
+    /// device, or external consumer (present, encoder), wait on
+    /// [`TargetFrame::fence`] ([`TargetFrame::wait_timeout`]) or poll
+    /// [`TargetFrame::is_complete`]. Use [`Frame::finish_to_and_wait`]
+    /// for the synchronous behavior.
+    ///
+    /// `target` must match the finished size (the upscale target when
+    /// recorded, otherwise the frame size), have a single mip level,
+    /// be `Direct` or `DirectInterpolated` (storage-writable), and use
+    /// `Rgba16Float`, `Rgba32Float`, `Rgba8Unorm`, or `Bgra8Unorm`.
+    /// sRGB formats are rejected: the output pass already encodes, so
+    /// an sRGB view would encode twice. 8-bit targets clamp values to
+    /// `0.0..=1.0`. Planar encoder formats (NV12 and friends) are not
+    /// supported yet; they need a YUV encode pass.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidOutputTarget`] for an unsuitable target
+    /// (checked before any GPU work is encoded), otherwise as
+    /// [`Frame::finish`].
+    pub fn finish_to(self, target: &Texture) -> Result<TargetFrame> {
+        validate_output_target(target, self.final_size())?;
+        let finished = self.finish_impl(Some(target))?;
+        Ok(TargetFrame {
+            meta: finished.meta,
+            fence: finished.fence,
+        })
+    }
+
+    /// [`Frame::finish_to`], then wait at most `timeout` for the GPU
+    /// to complete it. The target is ready for any consumer on return.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::finish_to`], plus timeout or device loss while
+    /// waiting. On timeout the submission is not cancelled, but the
+    /// result is not returned; prefer [`Frame::finish_to`] +
+    /// [`TargetFrame::wait_timeout`] when a retryable wait is needed.
+    pub fn finish_to_and_wait(self, target: &Texture, timeout: Duration) -> Result<TargetFrame> {
+        let queue = self.fx.queue.clone();
+        let out = self.finish_to(target)?;
+        queue.wait_timeout(out.fence, timeout)?;
+        Ok(out)
+    }
+
     #[expect(clippy::too_many_lines, clippy::cast_precision_loss)]
-    pub fn finish(mut self) -> Result<OutputFrame> {
+    fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {
         let [w, h] = self.desc.size;
         let mut working = self.acquire("ephekta-working")?;
         let working_id = working
@@ -1816,22 +1908,36 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
+        let meta = self.desc.output.meta(self.desc.working);
+        if let Some(target) = target {
+            // Linear output also goes through the pass (code 3) here:
+            // the working texture is pooled, the target is not.
+            self.encode_output_to(&mut encoder, &working, working_read_id, target, final_size)?;
+            let fence = self.fx.queue.submit([encoder.finish()?])?;
+            return Ok(Finished {
+                texture: None,
+                size: final_size,
+                meta,
+                fence,
+            });
+        }
+
         if matches!(self.desc.output, Output::Linear) {
             let fence = self.fx.queue.submit([encoder.finish()?])?;
-            return Ok(OutputFrame {
-                texture: working,
+            return Ok(Finished {
+                texture: Some(working),
                 size: final_size,
-                meta: self.desc.output.meta(self.desc.working),
+                meta,
                 fence,
             });
         }
 
         let out = self.encode_output(&mut encoder, &working, working_read_id, final_size)?;
         let fence = self.fx.queue.submit([encoder.finish()?])?;
-        Ok(OutputFrame {
-            texture: out,
+        Ok(Finished {
+            texture: Some(out),
             size: final_size,
-            meta: self.desc.output.meta(self.desc.working),
+            meta,
             fence,
         })
     }
@@ -1850,6 +1956,114 @@ impl Frame<'_> {
         let out = self.finish()?;
         queue.wait_timeout(out.fence, timeout)?;
         Ok(out)
+    }
+}
+
+/// Internal result of [`Frame::finish_impl`]: the pooled output
+/// texture is present only for [`Frame::finish`]; a caller-owned
+/// target stays with the caller.
+struct Finished {
+    texture: Option<PooledTexture>,
+    size: [u32; 2],
+    meta: ColorMeta,
+    fence: SubmissionIndex,
+}
+
+/// Reject output targets the output pass cannot write correctly.
+/// Checked before encoding so a bad target costs no GPU work and
+/// leaves temporal history untouched.
+fn validate_output_target(target: &Texture, size: [u32; 2]) -> Result<()> {
+    if [target.width(), target.height()] != size {
+        return Err(Error::InvalidOutputTarget(
+            "size does not match the finished frame size",
+        ));
+    }
+    if target.mip_levels() != 1 {
+        return Err(Error::InvalidOutputTarget(
+            "target must have a single mip level",
+        ));
+    }
+    match target.format() {
+        TextureFormat::Rgba16Float
+        | TextureFormat::Rgba32Float
+        | TextureFormat::Rgba8Unorm
+        | TextureFormat::Bgra8Unorm => {}
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb => {
+            return Err(Error::InvalidOutputTarget(
+                "sRGB target would double-encode; use the Unorm format",
+            ));
+        }
+        _ => {
+            return Err(Error::InvalidOutputTarget(
+                "format must be Rgba16Float, Rgba32Float, Rgba8Unorm, or Bgra8Unorm",
+            ));
+        }
+    }
+    match target.kind() {
+        TextureKind::Direct | TextureKind::DirectInterpolated => {}
+        TextureKind::Interpolated => {
+            return Err(Error::InvalidOutputTarget(
+                "target must be Direct or DirectInterpolated (storage-writable)",
+            ));
+        }
+    }
+    if target.bindless_id(ResourceAccess::Write, 0).is_none() {
+        return Err(Error::InvalidOutputTarget(
+            "target has no storage-write bindless id",
+        ));
+    }
+    Ok(())
+}
+
+/// Frame finished into a caller-owned target texture by
+/// [`Frame::finish_to`]. The texture stays with the caller; this
+/// carries its color metadata and completion fence. GPU work may
+/// still be in flight: see [`TargetFrame::fence`].
+#[derive(Debug, Clone, Copy)]
+pub struct TargetFrame {
+    meta: ColorMeta,
+    fence: SubmissionIndex,
+}
+
+impl TargetFrame {
+    /// Color metadata of the finished frame in the target texture.
+    #[must_use]
+    pub const fn meta(&self) -> ColorMeta {
+        self.meta
+    }
+
+    /// Completion fence for the submission that wrote the target.
+    /// Later submissions on the same queue are ordered after it; wait
+    /// on it before use from another queue, device, or external
+    /// consumer (present, encoder).
+    #[must_use]
+    pub const fn fence(&self) -> SubmissionIndex {
+        self.fence
+    }
+
+    /// Whether this frame's GPU work has completed. Never blocks.
+    #[must_use]
+    pub fn is_complete(&self, fx: &Ephekta) -> bool {
+        fx.is_complete(self.fence)
+    }
+
+    /// Wait at most `timeout` for this frame to complete. Expiry does
+    /// not cancel the submission; waiting again is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Timeout or device loss while waiting.
+    pub fn wait_timeout(&self, fx: &Ephekta, timeout: Duration) -> Result<()> {
+        fx.wait_fence(self.fence, timeout)
+    }
+
+    /// Wait until this frame completes.
+    ///
+    /// # Errors
+    ///
+    /// Device loss while waiting.
+    pub fn wait(&self, fx: &Ephekta) -> Result<()> {
+        Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
     }
 }
 
