@@ -30,7 +30,7 @@ pub use lighting::{Light, LightingOptions, LitQuad, ShadowMode};
 pub use ngpu;
 pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 pub use ngpu::api::{
-    DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle,
+    DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle, SubmissionIndex,
 };
 pub use post::Effect;
 pub use temporal::{TaaOptions, UpscaleOptions};
@@ -40,8 +40,8 @@ use std::time::Duration;
 
 use ngpu::api::{
     Access, BufferDesc, BufferFlags, BufferKind, ComputePipeline, ComputePipelineDesc, Device,
-    NgpuError, PooledTexture, Queue, ResourceAccess, ResourceUse, ShaderDesc, Texture, TextureDesc,
-    TextureFlags, TextureFormat, TextureKind, TexturePool,
+    Maintain, NgpuError, PooledTexture, Queue, ResourceAccess, ResourceUse, ShaderDesc, Texture,
+    TextureDesc, TextureFlags, TextureFormat, TextureKind, TexturePool,
 };
 
 /// Default intermediate texture pool budget: sixteen 4K `Rgba16Float` frames.
@@ -362,6 +362,33 @@ impl Ephekta {
             taa: None,
             upscale: None,
         })
+    }
+
+    /// Whether the submission behind `fence` has completed on the GPU.
+    /// Never blocks.
+    #[must_use]
+    pub fn is_complete(&self, fence: SubmissionIndex) -> bool {
+        self.queue.is_complete(fence)
+    }
+
+    /// Wait at most `timeout` for `fence`. Expiry does not cancel the
+    /// submission; waiting again is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Timeout, a fence from another queue, or device loss while waiting.
+    pub fn wait_fence(&self, fence: SubmissionIndex, timeout: Duration) -> Result<()> {
+        Ok(self.queue.wait_timeout(fence, timeout)?)
+    }
+
+    /// Reclaim completed submissions without blocking. Call once per
+    /// frame when pipelining several [`Frame::finish`] submissions.
+    ///
+    /// # Errors
+    ///
+    /// Device loss while reclaiming.
+    pub fn poll(&self) -> Result<()> {
+        Ok(self.queue.poll(Maintain::Poll)?)
     }
 }
 
@@ -1510,7 +1537,16 @@ impl Frame<'_> {
     }
 
     /// Finish the frame: clear, composite layers in order, convert to the
-    /// output space, and return the output texture with its metadata.
+    /// output space, submit, and return the output texture with its
+    /// metadata and completion fence. This does **not** wait for the GPU:
+    /// several frames may be in flight at once (preview + export, or
+    /// frame pipelining). Work submitted later on the same queue is
+    /// ordered after this frame, so [`OutputFrame::read_pixels`] and the
+    /// next [`Ephekta::begin`] are safe without waiting; before handing
+    /// the texture to another queue, device, or external consumer, wait
+    /// on [`OutputFrame::fence`] ([`OutputFrame::wait_timeout`]) or poll
+    /// [`OutputFrame::is_complete`]. Use [`Frame::finish_and_wait`] for
+    /// the old synchronous behavior.
     ///
     /// # Errors
     ///
@@ -1670,38 +1706,90 @@ impl Frame<'_> {
             .ok_or(Error::MissingBindlessId("working"))?;
 
         if matches!(self.desc.output, Output::Linear) {
-            let index = self.fx.queue.submit([encoder.finish()?])?;
-            self.fx.queue.wait_timeout(index, Duration::from_secs(30))?;
+            let fence = self.fx.queue.submit([encoder.finish()?])?;
             return Ok(OutputFrame {
                 texture: working,
                 size: final_size,
                 meta: self.desc.output.meta(self.desc.working),
+                fence,
             });
         }
 
         let out = self.encode_output(&mut encoder, &working, working_read_id, final_size)?;
-        let index = self.fx.queue.submit([encoder.finish()?])?;
-        self.fx.queue.wait_timeout(index, Duration::from_secs(30))?;
+        let fence = self.fx.queue.submit([encoder.finish()?])?;
         Ok(OutputFrame {
             texture: out,
             size: final_size,
             meta: self.desc.output.meta(self.desc.working),
+            fence,
         })
+    }
+
+    /// [`Frame::finish`], then wait at most `timeout` for the GPU to
+    /// complete it. The returned frame is ready for any consumer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::finish`], plus timeout or device loss while waiting.
+    /// On timeout the submission is not cancelled, but the output frame
+    /// is not returned; prefer [`Frame::finish`] + [`OutputFrame::wait_timeout`]
+    /// when a retryable wait is needed.
+    pub fn finish_and_wait(self, timeout: Duration) -> Result<OutputFrame> {
+        let queue = self.fx.queue.clone();
+        let out = self.finish()?;
+        queue.wait_timeout(out.fence, timeout)?;
+        Ok(out)
     }
 }
 
 /// Finished frame. The texture is pooled; dropping returns it.
 /// Do not retain cloned references to it (contents change on reuse).
+/// GPU work may still be in flight: see [`OutputFrame::fence`].
 pub struct OutputFrame {
     texture: PooledTexture,
     size: [u32; 2],
     meta: ColorMeta,
+    fence: SubmissionIndex,
 }
 
 impl OutputFrame {
     #[must_use]
     pub const fn texture(&self) -> &Texture {
         self.texture.texture()
+    }
+
+    /// Completion fence for the submission that produced this frame.
+    /// Later submissions on the same queue are ordered after it; wait
+    /// on it before use from another queue, device, or external
+    /// consumer (present, encoder).
+    #[must_use]
+    pub const fn fence(&self) -> SubmissionIndex {
+        self.fence
+    }
+
+    /// Whether this frame's GPU work has completed. Never blocks.
+    #[must_use]
+    pub fn is_complete(&self, fx: &Ephekta) -> bool {
+        fx.is_complete(self.fence)
+    }
+
+    /// Wait at most `timeout` for this frame to complete. Expiry does
+    /// not cancel the submission; waiting again is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Timeout or device loss while waiting.
+    pub fn wait_timeout(&self, fx: &Ephekta, timeout: Duration) -> Result<()> {
+        fx.wait_fence(self.fence, timeout)
+    }
+
+    /// Wait until this frame completes.
+    ///
+    /// # Errors
+    ///
+    /// Device loss while waiting.
+    pub fn wait(&self, fx: &Ephekta) -> Result<()> {
+        Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
     }
 
     #[must_use]
@@ -1714,7 +1802,9 @@ impl OutputFrame {
         self.meta
     }
 
-    /// Read RGBA values as `f32` (verification / preview).
+    /// Read RGBA values as `f32` (verification / preview). The readback
+    /// is submitted on the same queue after this frame and waited on,
+    /// so no prior [`OutputFrame::wait`] is needed.
     ///
     /// # Errors
     ///
