@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use ephekta::ngpu::api::{
-    Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor, Texture, TextureDataLayout,
-    TextureDesc, TextureFlags, TextureFormat, TextureKind,
+    Device, Instance, NgpuError, Queue, RequestAdapterOptions, RuntimeDescriptor, Texture,
+    TextureDataLayout, TextureDesc, TextureFlags, TextureFormat, TextureKind,
 };
 use ephekta::reference;
 use ephekta::{
@@ -442,6 +442,24 @@ fn layer_negative_scale_flips() {
     assert!(pixels[3][0] > 0.9 && pixels[3][2] < 0.1, "{:?}", pixels[3]);
 }
 
+fn try_target_texture(
+    device: &Device,
+    size: [u32; 2],
+    format: TextureFormat,
+    kind: TextureKind,
+    mip_levels: u32,
+) -> Result<Texture, NgpuError> {
+    device.create_texture(&TextureDesc {
+        label: Some("ephekta-test-output-target"),
+        width: size[0],
+        height: size[1],
+        format,
+        kind,
+        flags: TextureFlags::COPY_SRC,
+        mip_levels,
+    })
+}
+
 fn target_texture(
     device: &Device,
     size: [u32; 2],
@@ -449,17 +467,7 @@ fn target_texture(
     kind: TextureKind,
     mip_levels: u32,
 ) -> Texture {
-    device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-test-output-target"),
-            width: size[0],
-            height: size[1],
-            format,
-            kind,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels,
-        })
-        .expect("target texture")
+    try_target_texture(device, size, format, kind, mip_levels).expect("target texture")
 }
 
 #[test]
@@ -539,14 +547,6 @@ fn finish_to_rejects_invalid_targets() {
             TextureKind::DirectInterpolated,
             1,
         ),
-        // sRGB would double-encode.
-        target_texture(
-            &device,
-            [4, 4],
-            TextureFormat::Rgba8UnormSrgb,
-            TextureKind::DirectInterpolated,
-            1,
-        ),
         // Single channel.
         target_texture(
             &device,
@@ -583,6 +583,28 @@ fn finish_to_rejects_invalid_targets() {
             target.height(),
             target.mip_levels()
         );
+    }
+    // sRGB would double-encode, so it must be rejected somewhere.
+    // A storage-writable sRGB texture has no legal typed UAV on
+    // DX12, so ngpu may reject it at creation instead of letting
+    // finish_to reject it; either rejection satisfies this case.
+    // The accepted target below runs afterwards, proving the
+    // rejection did not remove the device.
+    match try_target_texture(
+        &device,
+        [4, 4],
+        TextureFormat::Rgba8UnormSrgb,
+        TextureKind::DirectInterpolated,
+        1,
+    ) {
+        Err(e) => eprintln!("sRGB target rejected at creation: {e}"),
+        Ok(target) => {
+            let frame = fx.begin(linear_desc([4, 4])).expect("begin");
+            assert!(
+                matches!(frame.finish_to(&target), Err(Error::InvalidOutputTarget(_))),
+                "sRGB target must be rejected by finish_to if creation succeeds"
+            );
+        }
     }
     // A Direct (write-only) target is accepted, and the synchronous
     // variant returns a completed frame.
