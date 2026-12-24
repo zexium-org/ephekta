@@ -113,7 +113,7 @@ impl FrameDesc {
             size,
             working: WorkingSpace::Linear709,
             output: Output::SdrSrgb,
-            tone_map: ToneMap::Aces,
+            tone_map: ToneMap::Auto,
         }
     }
 }
@@ -1312,10 +1312,10 @@ impl Frame<'_> {
                     Output::HdrHlg => 2,
                     Output::Linear => 3,
                 },
-                match self.desc.tone_map {
+                match self.desc.tone_map.resolve(self.desc.output) {
                     ToneMap::Aces => 0,
                     ToneMap::AgX => 1,
-                    ToneMap::None => 2,
+                    ToneMap::Auto | ToneMap::None => 2,
                 },
                 match self.desc.working {
                     WorkingSpace::Linear709 => 0,
@@ -1778,6 +1778,38 @@ mod tests {
             ColorMeta::linear709()
         );
         assert_eq!(Transform::identity().scale, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn hdr_output_meta_is_full_range_rgb() {
+        // The output pass writes full-range RGB texels; declaring a
+        // limited-range YCbCr signal made receivers shift the colors.
+        for (output, preset) in [
+            (Output::HdrPq, ColorMeta::bt2020_pq_full()),
+            (Output::HdrHlg, ColorMeta::bt2020_hlg_full()),
+        ] {
+            let meta = output.meta(WorkingSpace::Linear709);
+            assert_eq!(meta, preset);
+            assert_eq!(meta.range, Range::Full);
+            assert_eq!(meta.matrix, Matrix::Identity);
+            assert_eq!(meta.primaries, Primaries::Bt2020);
+        }
+        // The limited preset stays for YCbCr video input.
+        assert_eq!(ColorMeta::bt2020_pq_limited().range, Range::Limited);
+        assert_eq!(ColorMeta::bt2020_pq_limited().matrix, Matrix::Bt2020Ncl);
+    }
+
+    #[test]
+    fn tone_map_auto_resolves_by_output() {
+        assert_eq!(ToneMap::Auto.resolve(Output::SdrSrgb), ToneMap::Aces);
+        assert_eq!(ToneMap::Auto.resolve(Output::HdrPq), ToneMap::None);
+        assert_eq!(ToneMap::Auto.resolve(Output::HdrHlg), ToneMap::None);
+        assert_eq!(ToneMap::Auto.resolve(Output::Linear), ToneMap::None);
+        // Explicit operators are respected on every output.
+        assert_eq!(ToneMap::Aces.resolve(Output::HdrPq), ToneMap::Aces);
+        assert_eq!(ToneMap::None.resolve(Output::SdrSrgb), ToneMap::None);
+        assert_eq!(FrameDesc::new([1, 1]).tone_map, ToneMap::Auto);
+        assert_eq!(ToneMap::default(), ToneMap::Auto);
     }
 
     #[test]
