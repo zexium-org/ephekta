@@ -2015,10 +2015,11 @@ fn validate_output_target(target: &Texture, size: [u32; 2]) -> Result<()> {
     Ok(())
 }
 
-/// Frame finished into a caller-owned target texture by
-/// [`Frame::finish_to`]. The texture stays with the caller; this
-/// carries its color metadata and completion fence. GPU work may
-/// still be in flight: see [`TargetFrame::fence`].
+/// Frame finished into a caller-owned target texture.
+///
+/// Returned by [`Frame::finish_to`]. The texture stays with the
+/// caller; this carries its color metadata and completion fence.
+/// GPU work may still be in flight: see [`TargetFrame::fence`].
 #[derive(Debug, Clone, Copy)]
 pub struct TargetFrame {
     meta: ColorMeta,
