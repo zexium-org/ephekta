@@ -1,6 +1,6 @@
 [ngpu_compute]
 [numthreads(64, 1, 1)]
-void cs_main(Scattered<float4> instances, Scattered<uint> visible,
+void cs_main(BufRO<float4> instances, Scattered<uint> visible,
              Scattered<Interlocked<uint>> counter,
              Scattered<Interlocked<uint>> tile_count, Scattered<uint> tile_start,
              Scattered<uint> tile_list,

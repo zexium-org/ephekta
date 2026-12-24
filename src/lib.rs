@@ -1785,7 +1785,7 @@ mod tests {
         // 17 layer words exceed ngpu's 8 push-constant user slots;
         // as entry scalars they generated undefined `_uw8`..`_uw16`.
         let source = include_str!("shader/composite.slang");
-        assert!(source.contains("Scattered<uint> params"));
+        assert!(source.contains("BufRO<uint> params"));
         assert!(!source.contains("uint width, uint height"));
     }
 }

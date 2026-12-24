@@ -64,8 +64,8 @@ float3 hsl_to_rgb(float3 hsl) {
 [ngpu_compute]
 [numthreads(16, 16, 1)]
 void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
-             Interpolated<float4> aux, Scattered<float4> params,
-             Scattered<float4> lut,
+             Interpolated<float4> aux, BufRO<float4> params,
+             BufRO<float4> lut,
              uint width, uint height, uint src_width, uint src_height,
              uint aux_width, uint aux_height, uint mode, ThreadId id) {
     if (id.x >= width || id.y >= height) { return; }

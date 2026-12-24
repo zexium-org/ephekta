@@ -4,20 +4,20 @@ import ngpu_std;
 // Visibility texture: [id + 1 + coverage_frac, depth, normal.x, normal.y]
 // (id 0 = background; normal.z reconstructed, facing camera).
 
-float3 quad_center(Scattered<float4> quads, uint i) { return quads[i * 6u].xyz; }
-float quad_opacity(Scattered<float4> quads, uint i) { return quads[i * 6u].w; }
-float2 quad_half(Scattered<float4> quads, uint i) { return quads[i * 6u + 1u].xy; }
-float quad_rotation(Scattered<float4> quads, uint i) { return quads[i * 6u + 1u].z; }
-float quad_roughness(Scattered<float4> quads, uint i) { return quads[i * 6u + 1u].w; }
-float3 quad_albedo(Scattered<float4> quads, uint i) { return quads[i * 6u + 2u].rgb; }
-float quad_metalness(Scattered<float4> quads, uint i) { return quads[i * 6u + 2u].w; }
-float3 quad_emissive(Scattered<float4> quads, uint i) { return quads[i * 6u + 3u].rgb; }
-float quad_transmission(Scattered<float4> quads, uint i) { return quads[i * 6u + 3u].w; }
-float3 quad_normal(Scattered<float4> quads, uint i) {
+float3 quad_center(BufRO<float4> quads, uint i) { return quads[i * 6u].xyz; }
+float quad_opacity(BufRO<float4> quads, uint i) { return quads[i * 6u].w; }
+float2 quad_half(BufRO<float4> quads, uint i) { return quads[i * 6u + 1u].xy; }
+float quad_rotation(BufRO<float4> quads, uint i) { return quads[i * 6u + 1u].z; }
+float quad_roughness(BufRO<float4> quads, uint i) { return quads[i * 6u + 1u].w; }
+float3 quad_albedo(BufRO<float4> quads, uint i) { return quads[i * 6u + 2u].rgb; }
+float quad_metalness(BufRO<float4> quads, uint i) { return quads[i * 6u + 2u].w; }
+float3 quad_emissive(BufRO<float4> quads, uint i) { return quads[i * 6u + 3u].rgb; }
+float quad_transmission(BufRO<float4> quads, uint i) { return quads[i * 6u + 3u].w; }
+float3 quad_normal(BufRO<float4> quads, uint i) {
     float3 n = quads[i * 6u + 4u].xyz;
     return dot(n, n) > 1e-8 ? normalize(n) : float3(0.0, 0.0, -1.0);
 }
-float quad_ior(Scattered<float4> quads, uint i) { return quads[i * 6u + 4u].w; }
+float quad_ior(BufRO<float4> quads, uint i) { return quads[i * 6u + 4u].w; }
 
 float2 disc_offset(uint tap, uint taps, float radius) {
     if (taps <= 1u || radius <= 0.0) { return float2(0.0, 0.0); }
@@ -28,7 +28,7 @@ float2 disc_offset(uint tap, uint taps, float radius) {
 }
 
 // Direction toward the light, distance to it, emitter radius.
-void light_vector(Scattered<float4> lights, uint i, float3 point,
+void light_vector(BufRO<float4> lights, uint i, float3 point,
                   out float3 to_light, out float dist, out float radius) {
     float4 v = lights[i * 3u];
     radius = lights[i * 3u + 2u].x;
@@ -42,7 +42,7 @@ void light_vector(Scattered<float4> lights, uint i, float3 point,
     }
 }
 
-bool analytic_occluded(Scattered<float4> quads, uint quad_count, uint self_index,
+bool analytic_occluded(BufRO<float4> quads, uint quad_count, uint self_index,
                        float3 point, float3 dir, float max_dist) {
     for (uint i = 0u; i < quad_count; i++) {
         if (i == self_index || quad_opacity(quads, i) <= 0.0) { continue; }
@@ -63,8 +63,8 @@ bool analytic_occluded(Scattered<float4> quads, uint quad_count, uint self_index
     return false;
 }
 
-float analytic_shadow(Scattered<float4> quads, uint quad_count, uint self_index,
-                      Scattered<float4> lights, uint light_index,
+float analytic_shadow(BufRO<float4> quads, uint quad_count, uint self_index,
+                      BufRO<float4> lights, uint light_index,
                       float3 point, uint samples) {
     float3 to_light;
     float dist;
@@ -82,9 +82,9 @@ float analytic_shadow(Scattered<float4> quads, uint quad_count, uint self_index,
     return float(visible) / float(taps);
 }
 
-float3 shade_pixel(Scattered<float4> quads, uint quad_index,
+float3 shade_pixel(BufRO<float4> quads, uint quad_index,
                    uint quad_count,
-                   Scattered<float4> lights, uint light_count,
+                   BufRO<float4> lights, uint light_count,
                    float shadow[8], float3 point, float3 normal,
                    float3 background, float3 ambient, float3 environment,
                    float gi_strength,
