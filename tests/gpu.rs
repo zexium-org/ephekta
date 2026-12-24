@@ -1,10 +1,13 @@
 //! GPU pixel tests against the CPU reference (`ephekta::reference`).
 //! Skipped without an adapter; CI sets `EPHEKTA_REQUIRE_GPU=1`.
 
-use ephekta::ngpu::api::{Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor};
+use ephekta::ngpu::api::{
+    Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor, Texture, TextureDesc,
+    TextureFlags, TextureFormat, TextureKind,
+};
 use ephekta::reference;
 use ephekta::{
-    Blend, ColorMeta, Ephekta, FrameDesc, LayerSource, Output, PlanarVideoFrame, ToneMap,
+    Blend, ColorMeta, Ephekta, Error, FrameDesc, LayerSource, Output, PlanarVideoFrame, ToneMap,
     Transform, VideoFormat, WorkingSpace,
 };
 
@@ -279,4 +282,154 @@ fn hundred_thousand_instances() {
     eprintln!("100k instances record+finish: {:?}", start.elapsed());
     let pixels = out.read_pixels(&fx).expect("readback");
     assert!(pixels.iter().any(|p| p[3] > 0.0));
+}
+
+fn target_texture(
+    device: &Device,
+    size: [u32; 2],
+    format: TextureFormat,
+    kind: TextureKind,
+    mip_levels: u32,
+) -> Texture {
+    device
+        .create_texture(&TextureDesc {
+            label: Some("ephekta-test-output-target"),
+            width: size[0],
+            height: size[1],
+            format,
+            kind,
+            flags: TextureFlags::COPY_SRC,
+            mip_levels,
+        })
+        .expect("target texture")
+}
+
+#[test]
+fn finish_to_writes_caller_target() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // NV12 BT.709 limited red, linear output into an 8-bit target.
+    let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
+    video
+        .upload(
+            &queue,
+            &[&[63u8; 16], &[102, 240, 102, 240, 102, 240, 102, 240]],
+        )
+        .expect("upload");
+    let target = target_texture(
+        &device,
+        [4, 4],
+        TextureFormat::Rgba8Unorm,
+        TextureKind::DirectInterpolated,
+        1,
+    );
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Video(&video),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    let meta = frame.finish_to(&target).expect("finish_to");
+    assert_eq!(meta, ColorMeta::linear709());
+    // Read the target back as the next frame's layer.
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Rgba(&target),
+            meta,
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    let out = frame.finish().expect("finish");
+    let pixels = out.read_pixels(&fx).expect("readback");
+    let expected = reference::yuv_to_working(
+        [63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0],
+        ColorMeta::bt709_limited(),
+        8,
+        WorkingSpace::Linear709,
+    );
+    for px in &pixels {
+        // 8-bit target quantization on top of the usual tolerance.
+        assert_close(*px, expected, 0.01);
+        assert!((px[3] - 1.0).abs() < 0.01);
+    }
+}
+
+#[test]
+fn finish_to_rejects_invalid_targets() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let cases = [
+        // Size mismatch.
+        target_texture(
+            &device,
+            [8, 4],
+            TextureFormat::Rgba16Float,
+            TextureKind::DirectInterpolated,
+            1,
+        ),
+        // sRGB would double-encode.
+        target_texture(
+            &device,
+            [4, 4],
+            TextureFormat::Rgba8UnormSrgb,
+            TextureKind::DirectInterpolated,
+            1,
+        ),
+        // Single channel.
+        target_texture(
+            &device,
+            [4, 4],
+            TextureFormat::R8Unorm,
+            TextureKind::DirectInterpolated,
+            1,
+        ),
+        // Sampled-only kind has no storage-write view.
+        target_texture(
+            &device,
+            [4, 4],
+            TextureFormat::Rgba16Float,
+            TextureKind::Interpolated,
+            1,
+        ),
+        // Only level 0 would be written.
+        target_texture(
+            &device,
+            [4, 4],
+            TextureFormat::Rgba16Float,
+            TextureKind::DirectInterpolated,
+            2,
+        ),
+    ];
+    for target in &cases {
+        let frame = fx.begin(linear_desc([4, 4])).expect("begin");
+        assert!(
+            matches!(frame.finish_to(target), Err(Error::InvalidOutputTarget(_))),
+            "format {:?} kind {:?} {}x{} mips {}",
+            target.format(),
+            target.kind(),
+            target.width(),
+            target.height(),
+            target.mip_levels()
+        );
+    }
+    // A Direct (write-only) target is accepted.
+    let target = target_texture(
+        &device,
+        [4, 4],
+        TextureFormat::Rgba16Float,
+        TextureKind::Direct,
+        1,
+    );
+    let frame = fx.begin(FrameDesc::new([4, 4])).expect("begin");
+    assert_eq!(
+        frame.finish_to(&target).expect("finish_to"),
+        ColorMeta::srgb_full()
+    );
 }
