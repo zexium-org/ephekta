@@ -151,12 +151,44 @@ impl Blend {
     }
 }
 
-/// Layer placement: translation (pixels), scale, rotation (radians).
+/// Source rectangle (pixels) shown by a layer. The cropped region is
+/// the layer's natural size: at scale 1 it occupies exactly
+/// `size` frame pixels, it is not stretched to the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropRect {
+    /// Top-left corner in source pixels.
+    pub origin: [f32; 2],
+    /// Extent in source pixels; must be positive and inside the source.
+    pub size: [f32; 2],
+}
+
+impl CropRect {
+    #[must_use]
+    pub const fn new(origin: [f32; 2], size: [f32; 2]) -> Self {
+        Self { origin, size }
+    }
+}
+
+/// Layer placement in frame pixels.
+///
+/// The layer's natural size is its (cropped) source size. `scale`
+/// multiplies that size, so identity places the source at its actual
+/// pixel size with its top-left at the frame origin; a source smaller
+/// than the frame no longer stretches to fill it. Use
+/// [`Self::fit_contain`] / [`Self::fit_cover`] for aspect-preserving
+/// frame fits.
+///
+/// `anchor` is a point in cropped-layer pixels (default the top-left
+/// corner); `translate` is where that point lands in the frame, and
+/// `rotation` (radians) rotates about it. A negative `scale` component
+/// flips the layer about the anchor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
     pub translate: [f32; 2],
     pub scale: [f32; 2],
     pub rotation: f32,
+    pub anchor: [f32; 2],
+    pub crop: Option<CropRect>,
 }
 
 impl Transform {
@@ -166,7 +198,63 @@ impl Transform {
             translate: [0.0, 0.0],
             scale: [1.0, 1.0],
             rotation: 0.0,
+            anchor: [0.0, 0.0],
+            crop: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_anchor(mut self, anchor: [f32; 2]) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_crop(mut self, crop: CropRect) -> Self {
+        self.crop = Some(crop);
+        self
+    }
+
+    #[expect(clippy::cast_precision_loss)]
+    /// Natural size centered in the frame. `layer_size` is the
+    /// displayed (cropped) size in source pixels.
+    #[must_use]
+    pub fn centered(frame_size: [u32; 2], layer_size: [f32; 2]) -> Self {
+        Self::identity()
+            .with_anchor([layer_size[0] / 2.0, layer_size[1] / 2.0])
+            .with_translate([frame_size[0] as f32 / 2.0, frame_size[1] as f32 / 2.0])
+    }
+
+    /// Aspect-preserving fit wholly inside the frame (letterbox).
+    #[must_use]
+    pub fn fit_contain(frame_size: [u32; 2], layer_size: [f32; 2]) -> Self {
+        Self::fit(frame_size, layer_size, f32::min)
+    }
+
+    /// Aspect-preserving fit covering the whole frame (overflow cropped
+    /// by the frame edge).
+    #[must_use]
+    pub fn fit_cover(frame_size: [u32; 2], layer_size: [f32; 2]) -> Self {
+        Self::fit(frame_size, layer_size, f32::max)
+    }
+
+    #[expect(clippy::cast_precision_loss)]
+    fn fit(frame_size: [u32; 2], layer_size: [f32; 2], pick: fn(f32, f32) -> f32) -> Self {
+        let mut transform = Self::centered(frame_size, layer_size);
+        if layer_size[0] > 0.0 && layer_size[1] > 0.0 {
+            let scale = pick(
+                frame_size[0] as f32 / layer_size[0],
+                frame_size[1] as f32 / layer_size[1],
+            );
+            transform.scale = [scale, scale];
+        }
+        transform
+    }
+
+    #[must_use]
+    pub const fn with_translate(mut self, translate: [f32; 2]) -> Self {
+        self.translate = translate;
+        self
     }
 }
 
@@ -407,11 +495,13 @@ const fn primaries_code(primaries: Primaries) -> u32 {
 }
 
 impl Frame<'_> {
+    #[expect(clippy::cast_precision_loss)]
     /// Composite one layer over the layers below it.
     ///
     /// # Errors
     ///
-    /// Transform or opacity is non-finite, or scale is not positive.
+    /// Transform or opacity is non-finite, scale is zero, or the crop
+    /// rectangle is empty or outside the source.
     pub fn layer(
         &mut self,
         source: LayerSource<'_>,
@@ -421,8 +511,9 @@ impl Frame<'_> {
         opacity: f32,
     ) -> Result<()> {
         let finite = transform.translate.iter().all(|v| v.is_finite())
-            && transform.scale.iter().all(|v| v.is_finite() && *v > 0.0)
+            && transform.scale.iter().all(|v| v.is_finite() && *v != 0.0)
             && transform.rotation.is_finite()
+            && transform.anchor.iter().all(|v| v.is_finite())
             && opacity.is_finite();
         if !finite {
             return Err(Error::InvalidLayer("non-finite transform or opacity"));
@@ -458,6 +549,16 @@ impl Frame<'_> {
                 }
             }
         };
+        if let Some(crop) = transform.crop {
+            let inside = crop.origin.iter().chain(&crop.size).all(|v| v.is_finite())
+                && crop.origin.iter().all(|v| *v >= 0.0)
+                && crop.size.iter().all(|v| *v > 0.0)
+                && crop.origin[0] + crop.size[0] <= record.src_size[0] as f32
+                && crop.origin[1] + crop.size[1] <= record.src_size[1] as f32;
+            if !inside {
+                return Err(Error::InvalidLayer("crop outside source"));
+            }
+        }
         self.layers.push(record);
         self.graph.push(Pass::Composite);
         Ok(())
@@ -1515,7 +1616,7 @@ impl Frame<'_> {
     /// # Errors
     ///
     /// Pool exhaustion, missing bindless id, or submit failure.
-    #[expect(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, clippy::cast_precision_loss)]
     pub fn finish(mut self) -> Result<OutputFrame> {
         let [w, h] = self.desc.size;
         let mut working = self.acquire("ephekta-working")?;
@@ -1524,7 +1625,7 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
-        // Layer parameters (17 words) exceed ngpu's 8 push-constant
+        // Layer parameters (23 words) exceed ngpu's 8 push-constant
         // user slots, so each layer gets a params buffer (same pattern
         // as the post pass). Buffers stay alive until after submit.
         let working_code = match self.desc.working {
@@ -1534,6 +1635,10 @@ impl Frame<'_> {
         let mut layer_params = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             let t = layer.transform;
+            let crop = t.crop.unwrap_or(CropRect {
+                origin: [0.0, 0.0],
+                size: [layer.src_size[0] as f32, layer.src_size[1] as f32],
+            });
             let words = [
                 w,
                 h,
@@ -1555,6 +1660,12 @@ impl Frame<'_> {
                 t.scale[0].to_bits(),
                 t.scale[1].to_bits(),
                 t.rotation.to_bits(),
+                t.anchor[0].to_bits(),
+                t.anchor[1].to_bits(),
+                crop.origin[0].to_bits(),
+                crop.origin[1].to_bits(),
+                crop.size[0].to_bits(),
+                crop.size[1].to_bits(),
             ];
             let params =
                 self.storage_buffer("ephekta-composite-params", (words.len() * 4) as u64, 4)?;
@@ -1782,7 +1893,7 @@ mod tests {
 
     #[test]
     fn composite_params_use_buffer_not_user_words() {
-        // 17 layer words exceed ngpu's 8 push-constant user slots;
+        // 23 layer words exceed ngpu's 8 push-constant user slots;
         // as entry scalars they generated undefined `_uw8`..`_uw16`.
         let source = include_str!("shader/composite.slang");
         assert!(source.contains("BufRO<uint> params"));

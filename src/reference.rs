@@ -4,7 +4,10 @@
 //! against this module. Tolerance for `Rgba16Float` storage is about
 //! `2e-3` absolute in linear space.
 
-use crate::{Blend, ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
+use crate::{
+    Blend, ColorMeta, CropRect, Matrix, Output, Primaries, Range, ToneMap, Transfer, Transform,
+    WorkingSpace,
+};
 
 const fn kr_kb(matrix: Matrix) -> (f32, f32) {
     match matrix {
@@ -305,6 +308,38 @@ const fn working_primaries(working: WorkingSpace) -> Primaries {
     }
 }
 
+/// Source position sampled by one destination pixel center.
+///
+/// Mirrors the composite shader's placement: natural (cropped) pixel
+/// size, `anchor` landing on `translate`, rotation about the anchor,
+/// and a negative scale flipping about it. `None` when the
+/// destination pixel falls outside the cropped layer.
+#[must_use]
+#[expect(clippy::cast_precision_loss)]
+pub fn layer_source_pos(
+    dst_center: [f32; 2],
+    transform: Transform,
+    src_size: [u32; 2],
+) -> Option<[f32; 2]> {
+    let crop = transform.crop.unwrap_or(CropRect {
+        origin: [0.0, 0.0],
+        size: [src_size[0] as f32, src_size[1] as f32],
+    });
+    let p = [
+        dst_center[0] - transform.translate[0],
+        dst_center[1] - transform.translate[1],
+    ];
+    let (sin, cos) = (-transform.rotation).sin_cos();
+    let q = [
+        transform.anchor[0] + f32::mul_add(sin, -p[1], cos * p[0]) / transform.scale[0],
+        transform.anchor[1] + f32::mul_add(cos, p[1], sin * p[0]) / transform.scale[1],
+    ];
+    if q[0] < 0.0 || q[1] < 0.0 || q[0] >= crop.size[0] || q[1] >= crop.size[1] {
+        return None;
+    }
+    Some([crop.origin[0] + q[0], crop.origin[1] + q[1]])
+}
+
 /// Signed distance to a rounded rect (negative inside).
 #[must_use]
 pub fn sd_rounded_rect(p: [f32; 2], half_size: [f32; 2], radius: f32) -> f32 {
@@ -416,5 +451,57 @@ mod tests {
         close([screen[0], screen[1], screen[2]], [0.6, 0.7, 0.8], 1e-6);
         let masked = blend(dst, [0.0, 0.0, 0.0, 0.5], Blend::AlphaMask, 1.0);
         assert_eq!(masked[3], 0.5);
+    }
+    #[test]
+    fn layer_placement_is_actual_size_not_frame_stretch() {
+        // 4x4 source in a larger frame: identity covers only 4x4 pixels.
+        let t = Transform::identity();
+        assert_eq!(layer_source_pos([3.5, 3.5], t, [4, 4]), Some([3.5, 3.5]));
+        assert_eq!(layer_source_pos([4.5, 0.5], t, [4, 4]), None);
+        assert_eq!(layer_source_pos([0.5, 10.5], t, [4, 4]), None);
+    }
+
+    #[test]
+    fn layer_anchor_crop_and_flip() {
+        // Crop the center 2x2 of a 4x4 source, scale 2x, anchor at the
+        // crop center landing on frame (10, 10): covers 8..12 both axes.
+        let t = Transform {
+            translate: [10.0, 10.0],
+            scale: [2.0, 2.0],
+            rotation: 0.0,
+            anchor: [1.0, 1.0],
+            crop: Some(CropRect::new([1.0, 1.0], [2.0, 2.0])),
+        };
+        assert_eq!(
+            layer_source_pos([10.5, 10.5], t, [4, 4]),
+            Some([2.25, 2.25])
+        );
+        assert_eq!(layer_source_pos([7.5, 10.5], t, [4, 4]), None);
+        assert!(layer_source_pos([8.5, 10.5], t, [4, 4]).is_some());
+        assert!(layer_source_pos([11.5, 10.5], t, [4, 4]).is_some());
+        assert_eq!(layer_source_pos([12.5, 10.5], t, [4, 4]), None);
+        // Negative scale flips about the anchor (top-left here).
+        let flip = Transform {
+            translate: [4.0, 0.0],
+            scale: [-1.0, 1.0],
+            ..Transform::identity()
+        };
+        assert_eq!(layer_source_pos([0.5, 0.5], flip, [4, 4]), Some([3.5, 0.5]));
+        assert_eq!(layer_source_pos([3.5, 0.5], flip, [4, 4]), Some([0.5, 0.5]));
+    }
+
+    #[test]
+    fn layer_fit_preserves_aspect() {
+        // 4x2 into 8x8: contain scales 2x (8x4, centered), cover 4x.
+        let contain = Transform::fit_contain([8, 8], [4.0, 2.0]);
+        assert_eq!(contain.scale, [2.0, 2.0]);
+        assert_eq!(contain.translate, [4.0, 4.0]);
+        assert_eq!(contain.anchor, [2.0, 1.0]);
+        assert!(layer_source_pos([0.5, 2.5], contain, [4, 2]).is_some());
+        assert_eq!(layer_source_pos([0.5, 1.5], contain, [4, 2]), None);
+        let cover = Transform::fit_cover([8, 8], [4.0, 2.0]);
+        assert_eq!(cover.scale, [4.0, 4.0]);
+        assert!(layer_source_pos([0.5, 0.5], cover, [4, 2]).is_some());
+        assert!(layer_source_pos([7.5, 7.5], cover, [4, 2]).is_some());
     }
 }
