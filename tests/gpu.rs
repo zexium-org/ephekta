@@ -1,10 +1,13 @@
 //! GPU pixel tests against the CPU reference (`ephekta::reference`).
 //! Skipped without an adapter; CI sets `EPHEKTA_REQUIRE_GPU=1`.
 
-use ephekta::ngpu::api::{Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor};
+use ephekta::ngpu::api::{
+    Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor, TextureDataLayout,
+    TextureDesc, TextureFlags, TextureFormat, TextureKind,
+};
 use ephekta::reference;
 use ephekta::{
-    Blend, ColorMeta, Ephekta, FrameDesc, LayerSource, Output, PlanarVideoFrame, ToneMap,
+    Blend, ColorMeta, CropRect, Ephekta, FrameDesc, LayerSource, Output, PlanarVideoFrame, ToneMap,
     Transform, VideoFormat, WorkingSpace,
 };
 
@@ -279,4 +282,123 @@ fn hundred_thousand_instances() {
     eprintln!("100k instances record+finish: {:?}", start.elapsed());
     let pixels = out.read_pixels(&fx).expect("readback");
     assert!(pixels.iter().any(|p| p[3] > 0.0));
+}
+
+#[test]
+fn layer_placement_actual_size_crop_anchor() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // 4x4 NV12 white.
+    let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
+    video
+        .upload(&queue, &[&[235u8; 16], &[128u8; 8]])
+        .expect("upload");
+    let render = |fx: &mut Ephekta, transform: Transform| {
+        let mut frame = fx.begin(linear_desc([8, 8])).expect("begin");
+        frame
+            .layer(
+                LayerSource::Video(&video),
+                ColorMeta::bt709_limited(),
+                transform,
+                Blend::Normal,
+                1.0,
+            )
+            .expect("layer");
+        let out = frame.finish().expect("finish");
+        out.read_pixels(fx).expect("readback")
+    };
+    // Identity: actual 4x4 size at the origin, not stretched to 8x8.
+    let pixels = render(&mut fx, Transform::identity());
+    assert!(pixels[3 * 8 + 3][3] > 0.9, "{:?}", pixels[3 * 8 + 3]);
+    assert_eq!(pixels[4 * 8 + 4], [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(pixels[7 * 8 + 7], [0.0, 0.0, 0.0, 0.0]);
+    // Center 2x2 crop at 2x scale, anchor at crop center on (4, 4):
+    // covers frame x/y in 2..6.
+    let placed = Transform {
+        translate: [4.0, 4.0],
+        scale: [2.0, 2.0],
+        rotation: 0.0,
+        anchor: [1.0, 1.0],
+        crop: Some(CropRect::new([1.0, 1.0], [2.0, 2.0])),
+    };
+    let pixels = render(&mut fx, placed);
+    assert!(pixels[2 * 8 + 2][3] > 0.9, "{:?}", pixels[2 * 8 + 2]);
+    assert!(pixels[5 * 8 + 5][3] > 0.9, "{:?}", pixels[5 * 8 + 5]);
+    assert_eq!(pixels[8 + 1], [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(pixels[6 * 8 + 6], [0.0, 0.0, 0.0, 0.0]);
+    // Crop outside the source is rejected at record time.
+    let mut frame = fx.begin(linear_desc([8, 8])).expect("begin");
+    assert!(
+        frame
+            .layer(
+                LayerSource::Video(&video),
+                ColorMeta::bt709_limited(),
+                Transform::identity().with_crop(CropRect::new([3.0, 0.0], [2.0, 2.0])),
+                Blend::Normal,
+                1.0,
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn layer_negative_scale_flips() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // 4x4 RGBA float: left half red, right half blue.
+    let texture = device
+        .create_texture(&TextureDesc {
+            label: Some("ephekta-test-flip"),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba32Float,
+            kind: TextureKind::DirectInterpolated,
+            flags: TextureFlags::COPY_SRC,
+            mip_levels: 1,
+        })
+        .expect("texture");
+    let mut raw = Vec::new();
+    for _ in 0..4 {
+        for x in 0..4 {
+            let px: [f32; 4] = if x < 2 {
+                [1.0, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            for v in px {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    queue
+        .write_texture(
+            &texture,
+            &raw,
+            &TextureDataLayout {
+                mip_level: 0,
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+        )
+        .expect("upload");
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Rgba(&texture),
+            ColorMeta::linear709(),
+            Transform {
+                translate: [4.0, 0.0],
+                scale: [-1.0, 1.0],
+                ..Transform::identity()
+            },
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    let out = frame.finish().expect("finish");
+    let pixels = out.read_pixels(&fx).expect("readback");
+    assert!(pixels[0][2] > 0.9 && pixels[0][0] < 0.1, "{:?}", pixels[0]);
+    assert!(pixels[3][0] > 0.9 && pixels[3][2] < 0.1, "{:?}", pixels[3]);
 }

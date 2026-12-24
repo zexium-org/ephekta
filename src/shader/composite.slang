@@ -8,10 +8,15 @@ import ngpu_std;
 // blend: 0=normal 1=add 2=screen 3=multiply 4=overlay 5=lighten 6=darken
 //        7=alpha mask 8=luma mask
 // Layer parameters arrive in a params buffer, not push-constant user
-// words: 17 words exceed ngpu's 8-word user slot limit.
+// words: 23 words exceed ngpu's 8-word user slot limit.
 // params: [width, height, src_width, src_height, mode, matrix, range,
 //          transfer, primaries, working, blend, opacity bits, tx bits,
-//          ty bits, sx bits, sy bits, rotation bits]
+//          ty bits, sx bits, sy bits, rotation bits, anchor x/y bits,
+//          crop origin x/y bits, crop size x/y bits]
+// Placement is in actual pixels: the (cropped) source at scale 1
+// occupies crop-size frame pixels, anchored at `anchor` (cropped-layer
+// pixels) landing on translate; rotation is about the anchor and a
+// negative scale flips about it.
 
 float4 load_clamped(Interpolated<float4> tex, int2 p, int2 size) {
     int2 c = clamp(p, int2(0, 0), size - int2(1, 1));
@@ -114,40 +119,46 @@ void cs_main(DirectSpatial<float4> dst,
     float sx = asfloat(params[14]);
     float sy = asfloat(params[15]);
     float rotation = asfloat(params[16]);
+    float2 anchor = float2(asfloat(params[17]), asfloat(params[18]));
+    float2 crop_origin = float2(asfloat(params[19]), asfloat(params[20]));
+    float2 crop_size = float2(asfloat(params[21]), asfloat(params[22]));
     if (id.x >= width || id.y >= height) { return; }
-    // Inverse transform: destination pixel center to layer space.
+    // Inverse transform: destination pixel center to cropped-layer
+    // space (actual pixels, not normalized to the frame).
     float2 p = float2(float(id.x) + 0.5, float(id.y) + 0.5) - float2(tx, ty);
     float c = cos(-rotation);
     float s = sin(-rotation);
-    p = float2(c * p.x - s * p.y, s * p.x + c * p.y) / float2(sx, sy);
-    if (p.x < 0.0 || p.y < 0.0 || p.x >= float(width) || p.y >= float(height)) {
+    p = anchor + float2(c * p.x - s * p.y, s * p.x + c * p.y) / float2(sx, sy);
+    if (p.x < 0.0 || p.y < 0.0 || p.x >= crop_size.x || p.y >= crop_size.y) {
         return;
     }
-    float2 src_pos = p / float2(float(width), float(height))
-        * float2(float(src_width), float(src_height));
+    float2 src_pos = crop_origin + p;
+    // Bilinear taps must not bleed past the crop edge.
+    float2 sample_pos = clamp(src_pos, crop_origin + 0.5,
+                              crop_origin + crop_size - 0.5);
     int2 src_size = int2(int(src_width), int(src_height));
     int2 half_size = max(src_size / 2, int2(1, 1));
 
     float4 src;
     if (mode == 0u) {
-        float4 texel = sample_bilinear(plane0, src_pos, src_size);
+        float4 texel = sample_bilinear(plane0, sample_pos, src_size);
         float3 rgb = convert_primaries(to_linear(texel.rgb, transfer), primaries, working);
         src = float4(rgb, texel.a);
     } else {
         float3 yuv;
         uint bits = 8u;
         if (mode == 1u) {
-            float y = sample_bilinear(plane0, src_pos, src_size).x;
+            float y = sample_bilinear(plane0, sample_pos, src_size).x;
             float2 uv = load_clamped(plane1, int2(src_pos / 2.0), half_size).xy;
             yuv = float3(y, uv.x, uv.y);
         } else if (mode == 2u) {
-            float y = sample_bilinear(plane0, src_pos, src_size).x;
+            float y = sample_bilinear(plane0, sample_pos, src_size).x;
             float u = load_clamped(plane1, int2(src_pos / 2.0), half_size).x;
             float v = load_clamped(plane2, int2(src_pos / 2.0), half_size).x;
             yuv = float3(y, u, v);
         } else {
             bits = 10u;
-            float4 y_texel = sample_bilinear(plane0, src_pos, src_size);
+            float4 y_texel = sample_bilinear(plane0, sample_pos, src_size);
             float y = ngpu_p010_decode(y_texel.xy);
             float4 uv_texel = load_clamped(plane1, int2(src_pos / 2.0), half_size);
             float u = ngpu_p010_decode(uv_texel.xy);
