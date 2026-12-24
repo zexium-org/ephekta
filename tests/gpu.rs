@@ -63,6 +63,44 @@ fn empty_frame_is_transparent_black() {
 }
 
 #[test]
+fn finish_is_async_and_fence_orders_frames() {
+    use std::time::Duration;
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // Two frames in flight without waiting between them.
+    let first = fx
+        .begin(linear_desc([64, 64]))
+        .expect("begin")
+        .finish()
+        .expect("finish first");
+    let second = fx
+        .begin(linear_desc([64, 64]))
+        .expect("begin")
+        .finish()
+        .expect("finish second");
+    assert!(second.fence() > first.fence());
+    fx.poll().expect("poll");
+    second
+        .wait_timeout(&fx, Duration::from_secs(30))
+        .expect("wait second");
+    // Waiting on the later fence implies the earlier one completed.
+    assert!(first.is_complete(&fx));
+    assert!(second.is_complete(&fx));
+    assert!(fx.is_complete(first.fence()));
+    let pixels = second.read_pixels(&fx).expect("readback");
+    assert!(pixels.iter().all(|p| *p == [0.0, 0.0, 0.0, 0.0]));
+
+    // Synchronous path still works and returns a completed frame.
+    let waited = fx
+        .begin(linear_desc([64, 64]))
+        .expect("begin")
+        .finish_and_wait(Duration::from_secs(30))
+        .expect("finish_and_wait");
+    assert!(waited.is_complete(&fx));
+    waited.wait(&fx).expect("wait completed");
+}
+
+#[test]
 fn zero_size_is_error() {
     let Some((device, queue)) = gpu() else { return };
     let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
