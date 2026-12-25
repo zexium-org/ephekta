@@ -30,7 +30,8 @@
 //! SVGF: temporal accumulation against the previous frame's shaded
 //! result (kept in [`crate::Ephekta`]), then edge-aware à-trous
 //! iterations guided by visibility depth/id. History is dropped when
-//! the frame size changes.
+//! the frame size changes, or on demand with
+//! [`crate::Ephekta::reset_history`] (scene cut / seek).
 
 use crate::{Error, Result};
 

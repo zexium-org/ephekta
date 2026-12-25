@@ -458,6 +458,22 @@ impl Ephekta {
         })
     }
 
+    /// Discard the retained TAA and SVGF history.
+    ///
+    /// Call this on a scene cut or seek, before [`Ephekta::begin`]
+    /// for the first frame of the new scene: that frame then resolves
+    /// without temporal accumulation instead of ghosting the previous
+    /// scene into it, and its result becomes the new history. History
+    /// is also dropped automatically when the frame size changes.
+    ///
+    /// Idempotent, and safe while the previous submission is still
+    /// in flight: the history textures return to the pool and are
+    /// not reused until the work that wrote them has retired.
+    pub fn reset_history(&mut self) {
+        self.history = None;
+        self.taa_history = None;
+    }
+
     /// Whether the submission behind `fence` has completed on the GPU.
     /// Never blocks.
     #[must_use]
@@ -676,7 +692,8 @@ impl Frame<'_> {
     /// Record TAA resolve against the previous frame's resolved
     /// image (kept in [`Ephekta`]). Applied after post effects,
     /// before upscale/output. Pair with [`temporal::jitter`].
-    /// History is dropped when the frame size changes.
+    /// History is dropped when the frame size changes, or on demand
+    /// with [`Ephekta::reset_history`] (scene cut / seek).
     ///
     /// # Errors
     ///
