@@ -1,36 +1,22 @@
 //! GPU pixel tests against the CPU reference (`ephekta::reference`).
-//! Skipped without an adapter; CI sets `EPHEKTA_REQUIRE_GPU=1`.
+//! Skipped without an adapter and on the Apple Paravirtual device
+//! (see `tests/common`); CI sets `EPHEKTA_REQUIRE_GPU=1`.
 
 use std::time::Duration;
 
 use ephekta::ngpu::api::{
-    Device, Instance, NgpuError, Queue, RequestAdapterOptions, RuntimeDescriptor, Texture,
-    TextureDataLayout, TextureDesc, TextureFlags, TextureFormat, TextureKind,
+    Device, NgpuError, Texture, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat,
+    TextureKind,
 };
+
+mod common;
+
+use common::gpu;
 use ephekta::reference;
 use ephekta::{
     Blend, ColorMeta, CropRect, Ephekta, Error, FrameDesc, LayerSource, Output, PlanarVideoFrame,
     ToneMap, Transform, VideoFormat, WorkingSpace,
 };
-
-fn gpu() -> Option<(Device, Queue)> {
-    let require = std::env::var_os("EPHEKTA_REQUIRE_GPU").is_some();
-    let attempt = (|| {
-        let instance = Instance::new()?;
-        let adapter = instance.request_adapter(&RequestAdapterOptions::default())?;
-        eprintln!("adapter: {:?}", adapter.get_info());
-        let runtime = adapter.request_runtime(&RuntimeDescriptor::default())?;
-        Device::new(runtime)
-    })();
-    match attempt {
-        Ok(pair) => Some(pair),
-        Err(e) => {
-            assert!(!require, "no GPU: {e}");
-            eprintln!("skip: no GPU: {e}");
-            None
-        }
-    }
-}
 
 fn linear_desc(size: [u32; 2]) -> FrameDesc {
     FrameDesc {

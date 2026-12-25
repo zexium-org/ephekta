@@ -16,3 +16,17 @@ and fence (`Frame::finish_to_and_wait` waits).
 See [PLAN.md](PLAN.md). Phases 0-6 implemented: compositing, zero-copy
 import, geometry/SDF/OIT, post, lighting/RT/SVGF, hybrid GI,
 depth of field / motion blur, TAA + spatial upscale.
+
+## Testing
+
+GPU tests (`tests/gpu.rs`, `tests/lighting.rs`, `tests/phase6.rs`,
+`tests/post.rs`) skip when no adapter is available; CI sets
+`EPHEKTA_REQUIRE_GPU=1` on Windows/macOS and in the lavapipe job so a
+missing adapter fails there. One exception: on the Apple Paravirtual
+device (hosted macOS CI) the GPU tests always skip, even with
+`EPHEKTA_REQUIRE_GPU=1`. Shader texture accesses do not land reliably
+on that device — a raw-Metal control with no ngpu code failed 32/32
+while CPU upload + blit readback and buffer-writing kernels passed
+32/32 (ngpu #108/#109) — and every ephekta GPU test is shader texture
+access, so none of them can be judged there. They still run on real
+hardware; a green macOS CI run therefore does not cover GPU rendering.

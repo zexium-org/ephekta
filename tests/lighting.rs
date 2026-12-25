@@ -1,28 +1,14 @@
-//! Phase 5 lighting GPU tests. Skipped without an adapter;
-//! CI sets `EPHEKTA_REQUIRE_GPU=1`. Ray-query path is opt-in via
+//! Phase 5 lighting GPU tests. Skipped without an adapter and on
+//! the Apple Paravirtual device (see `tests/common`); CI sets
+//! `EPHEKTA_REQUIRE_GPU=1`. Ray-query path is opt-in via
 //! `EPHEKTA_RT=1` (ngpu DX12 ray-query AV is undiagnosed).
 
-use ephekta::ngpu::api::{Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor};
+mod common;
+
+use common::gpu;
 use ephekta::{
     Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, ShadowMode, ToneMap, WorkingSpace,
 };
-
-fn gpu() -> Option<(Device, Queue)> {
-    let require = std::env::var_os("EPHEKTA_REQUIRE_GPU").is_some();
-    let attempt = (|| {
-        let instance = Instance::new()?;
-        let adapter = instance.request_adapter(&RequestAdapterOptions::default())?;
-        let runtime = adapter.request_runtime(&RuntimeDescriptor::default())?;
-        Device::new(runtime)
-    })();
-    match attempt {
-        Ok(pair) => Some(pair),
-        Err(e) => {
-            assert!(!require, "no GPU: {e}");
-            None
-        }
-    }
-}
 
 fn desc() -> FrameDesc {
     FrameDesc {
