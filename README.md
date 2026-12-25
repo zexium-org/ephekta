@@ -34,3 +34,24 @@ while CPU upload + blit readback and buffer-writing kernels passed
 32/32 (ngpu #108/#109) — and every ephekta GPU test is shader texture
 access, so none of them can be judged there. They still run on real
 hardware; a green macOS CI run therefore does not cover GPU rendering.
+
+## Performance
+
+Per-frame scratch buffers (layer/post params, geometry, lighting) are
+pooled in `Ephekta` and reused across frames once the submission that
+last used them has completed (`Ephekta::scratch_pool_stats` reports
+the retained count/bytes), instead of being created and destroyed
+every frame.
+
+Frame time is measured with the `perf_4k` example (3840x2160, layers
++ bloom + grade + TAA by default):
+
+```sh
+cargo run --release --example perf_4k -- [width height frames layers]
+```
+
+It prints wall ms/frame (3 frames in flight), CPU encode+submit
+ms/frame, and ngpu GPU-busy ms/frame where available (Metal only
+today; `n/a` elsewhere, never estimated). Software adapters
+(lavapipe/WARP) run on CPU, so their numbers do not represent real
+GPU performance; the adapter name is printed with the results.

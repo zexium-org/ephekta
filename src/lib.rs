@@ -35,13 +35,14 @@ pub use ngpu::api::{
 pub use post::Effect;
 pub use temporal::{TaaOptions, UpscaleOptions};
 
+use std::cell::RefCell;
 use std::fmt;
 use std::time::Duration;
 
 use ngpu::api::{
-    Access, BufferDesc, BufferFlags, BufferKind, ComputePipeline, ComputePipelineDesc, Device,
-    Maintain, NgpuError, PooledTexture, Queue, ResourceAccess, ResourceUse, ShaderDesc, Texture,
-    TextureDesc, TextureFlags, TextureFormat, TextureKind, TexturePool,
+    Access, Buffer, BufferDesc, BufferFlags, BufferKind, ComputePipeline, ComputePipelineDesc,
+    Device, Maintain, NgpuError, PooledTexture, Queue, ResourceAccess, ResourceUse, ShaderDesc,
+    Texture, TextureDesc, TextureFlags, TextureFormat, TextureKind, TexturePool,
 };
 
 /// Default intermediate texture pool budget: sixteen 4K `Rgba16Float` frames.
@@ -316,7 +317,23 @@ pub struct Ephekta {
     history: Option<(PooledTexture, PooledTexture, [u32; 2])>,
     /// TAA history: (resolved, size) of the previous frame.
     taa_history: Option<(PooledTexture, [u32; 2])>,
+    /// Reusable per-frame scratch buffers (params, geometry, lighting).
+    /// An entry is handed out again only after the submission that last
+    /// used it has completed, so a host `write_buffer` into it can never
+    /// race GPU reads from an in-flight frame.
+    scratch_pool: RefCell<Vec<ScratchBuffer>>,
 }
+
+/// One pooled scratch buffer and the last submission that read it.
+struct ScratchBuffer {
+    buffer: Buffer,
+    stride: u32,
+    last_use: Option<SubmissionIndex>,
+}
+
+/// Cap on retained scratch buffers; geometry tile lists alone can
+/// reach tens of MiB, so the largest entries are evicted past this.
+const SCRATCH_POOL_BUDGET: u64 = 128 << 20;
 
 fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
     let source = format!("{}{}", include_str!("shader/geom_common.slang"), entry);
@@ -431,6 +448,7 @@ impl Ephekta {
             )?,
             history: None,
             taa_history: None,
+            scratch_pool: RefCell::new(Vec::new()),
         })
     }
 
@@ -454,6 +472,7 @@ impl Ephekta {
             layers_recorded: 0,
             taa_recorded: false,
             upscale_recorded: false,
+            scratch: RefCell::new(Vec::new()),
         })
     }
 
@@ -499,6 +518,19 @@ impl Ephekta {
     pub fn poll(&self) -> Result<()> {
         Ok(self.queue.poll(Maintain::Poll)?)
     }
+
+    /// Scratch buffers currently retained for reuse: `(count, bytes)`.
+    /// Per-frame params/geometry/lighting buffers return here after
+    /// submit instead of being destroyed and recreated every frame;
+    /// an entry is reused only once its last submission completed.
+    #[must_use]
+    pub fn scratch_pool_stats(&self) -> (usize, u64) {
+        let pool = self.scratch_pool.borrow();
+        (
+            pool.len(),
+            pool.iter().map(|entry| entry.buffer.size()).sum(),
+        )
+    }
 }
 
 /// One recorded operation. [`Frame::finish`] executes operations in
@@ -529,6 +561,9 @@ pub struct Frame<'a> {
     layers_recorded: usize,
     taa_recorded: bool,
     upscale_recorded: bool,
+    /// Scratch buffers allocated for this frame; returned to the
+    /// [`Ephekta`] pool, tagged with the submission fence, at submit.
+    scratch: RefCell<Vec<ScratchBuffer>>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -1506,19 +1541,68 @@ impl Frame<'_> {
         Ok(())
     }
 
-    fn storage_buffer(
-        &self,
-        label: &'static str,
-        bytes: u64,
-        stride: u32,
-    ) -> Result<ngpu::api::Buffer> {
-        Ok(self.fx.device.create_buffer(&BufferDesc {
-            label: Some(label),
-            size: bytes.max(16),
-            kind: BufferKind::Scattered,
-            element_stride: Some(stride),
-            flags: BufferFlags::COPY_SRC,
-        })?)
+    /// Scratch buffer of at least `bytes`, reused from the pool when a
+    /// completed entry fits (best fit, same element stride); otherwise
+    /// newly created. Either way it is held by this frame until submit
+    /// and then returned to the pool tagged with the frame's fence, so
+    /// buffers are never shared between passes of one frame nor reused
+    /// while an earlier frame may still read them.
+    fn storage_buffer(&self, label: &'static str, bytes: u64, stride: u32) -> Result<Buffer> {
+        let bytes = bytes.max(16);
+        let reused = {
+            let mut pool = self.fx.scratch_pool.borrow_mut();
+            let best = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.stride == stride
+                        && entry.buffer.size() >= bytes
+                        && entry
+                            .last_use
+                            .is_none_or(|fence| self.fx.queue.is_complete(fence))
+                })
+                .min_by_key(|(_, entry)| entry.buffer.size())
+                .map(|(index, _)| index);
+            best.map(|index| pool.swap_remove(index).buffer)
+        };
+        let buffer = match reused {
+            Some(buffer) => buffer,
+            None => self.fx.device.create_buffer(&BufferDesc {
+                label: Some(label),
+                size: bytes,
+                kind: BufferKind::Scattered,
+                element_stride: Some(stride),
+                flags: BufferFlags::COPY_SRC,
+            })?,
+        };
+        self.scratch.borrow_mut().push(ScratchBuffer {
+            buffer: buffer.clone(),
+            stride,
+            last_use: None,
+        });
+        Ok(buffer)
+    }
+
+    /// Return this frame's scratch buffers to the pool after submit,
+    /// tagged with `fence` so reuse waits for GPU completion.
+    fn release_scratch(&self, fence: SubmissionIndex) {
+        let mut pool = self.fx.scratch_pool.borrow_mut();
+        for mut entry in self.scratch.borrow_mut().drain(..) {
+            entry.last_use = Some(fence);
+            pool.push(entry);
+        }
+        // Evict the largest entries past the retained-bytes budget.
+        while pool.iter().map(|entry| entry.buffer.size()).sum::<u64>() > SCRATCH_POOL_BUDGET {
+            let Some(largest) = pool
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| entry.buffer.size())
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            pool.swap_remove(largest);
+        }
     }
 
     fn buffer_id(
@@ -1975,6 +2059,7 @@ impl Frame<'_> {
             // the working texture is pooled, the target is not.
             self.encode_output_to(&mut encoder, &working, working_read_id, target, final_size)?;
             let fence = self.fx.queue.submit([encoder.finish()?])?;
+            self.release_scratch(fence);
             return Ok(Finished {
                 texture: None,
                 size: final_size,
@@ -1985,6 +2070,7 @@ impl Frame<'_> {
 
         if matches!(self.desc.output, Output::Linear) {
             let fence = self.fx.queue.submit([encoder.finish()?])?;
+            self.release_scratch(fence);
             return Ok(Finished {
                 texture: Some(working),
                 size: final_size,
@@ -1995,6 +2081,7 @@ impl Frame<'_> {
 
         let out = self.encode_output(&mut encoder, &working, working_read_id, final_size)?;
         let fence = self.fx.queue.submit([encoder.finish()?])?;
+        self.release_scratch(fence);
         Ok(Finished {
             texture: Some(out),
             size: final_size,
