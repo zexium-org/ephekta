@@ -35,6 +35,17 @@ while CPU upload + blit readback and buffer-writing kernels passed
 access, so none of them can be judged there. They still run on real
 hardware; a green macOS CI run therefore does not cover GPU rendering.
 
+Ray-query shadows are covered by `ray_query_shadow` in
+`tests/gpu.rs`, which runs automatically wherever the adapter
+reports `RAY_QUERY` — in CI that means WARP (Windows test job) and
+lavapipe (gpu job); under `EPHEKTA_REQUIRE_GPU=1` a missing
+`RAY_QUERY` feature fails instead of skipping. Zero-copy import is
+only verified on its rejection paths in CI (bogus dma-buf,
+mismatched plane layout, odd/zero extent): no hosted adapter can
+produce a real decoder image, so successful dma-buf / Win32 shared
+handle / `IOSurface` import, modifiers, and acquire fences remain
+unverified until run against a real producer on real hardware.
+
 ## Performance
 
 Per-frame scratch buffers (layer/post params, geometry, lighting) are

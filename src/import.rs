@@ -11,6 +11,13 @@
 //! or reusing the image behind the handle. If the producer signals
 //! completion through a fence, pass it as `acquire`; ngpu waits for it
 //! before first GPU use. `None` means the image is already readable.
+//!
+//! Verification status: CI covers only rejection paths (bogus
+//! dma-buf, mismatched plane layout, odd/zero extent). A successful
+//! zero-copy import from a real producer — decoder dma-buf with a
+//! modifier, Win32 shared handle, `IOSurface`, acquire fence — is
+//! not verified on any real device yet; hosted CI adapters
+//! (lavapipe/WARP/paravirtual) cannot produce such images.
 
 use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 use ngpu::api::{
