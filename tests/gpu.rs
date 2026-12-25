@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use ephekta::ngpu::api::{
-    Device, NgpuError, Texture, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat,
+    Device, NgpuError, Queue, Texture, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat,
     TextureKind,
 };
 
@@ -608,4 +608,119 @@ fn finish_to_rejects_invalid_targets() {
     assert_eq!(finished.meta(), ColorMeta::srgb_full());
     assert!(finished.is_complete(&fx));
     finished.wait(&fx).expect("wait completed");
+}
+
+fn solid_texture(device: &Device, queue: &Queue, px: [f32; 4]) -> Texture {
+    let texture = device
+        .create_texture(&TextureDesc {
+            label: Some("ephekta-test-solid"),
+            width: 4,
+            height: 4,
+            format: TextureFormat::Rgba32Float,
+            kind: TextureKind::DirectInterpolated,
+            flags: TextureFlags::COPY_SRC,
+            mip_levels: 1,
+        })
+        .expect("texture");
+    let mut raw = Vec::new();
+    for _ in 0..16 {
+        for v in px {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    queue
+        .write_texture(
+            &texture,
+            &raw,
+            &TextureDataLayout {
+                mip_level: 0,
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+        )
+        .expect("upload");
+    texture
+}
+
+#[test]
+fn effect_between_layers_applies_in_recording_order() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let red = solid_texture(&device, &queue, [1.0, 0.0, 0.0, 1.0]);
+    let green = solid_texture(&device, &queue, [0.0, 1.0, 0.0, 1.0]);
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Rgba(&red),
+            ColorMeta::linear709(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("red layer");
+    // Per-layer effect: black out everything below, then composite
+    // green over it. Under the old fixed order (all layers, then
+    // effects) the result would be black.
+    frame
+        .effect(ephekta::Effect::Grade {
+            lift: [0.0; 3],
+            gamma: [1.0; 3],
+            gain: [0.0; 3],
+            saturation: 1.0,
+        })
+        .expect("grade");
+    frame
+        .layer(
+            LayerSource::Rgba(&green),
+            ColorMeta::linear709(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("green layer");
+    assert_eq!(frame.layer_count(), 2);
+    let out = frame.finish().expect("finish");
+    let pixels = out.read_pixels(&fx).expect("readback");
+    for px in &pixels {
+        assert_close(*px, [0.0, 1.0, 0.0], 2e-3);
+    }
+}
+
+#[test]
+fn operations_after_upscale_run_at_target_size() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let red = solid_texture(&device, &queue, [1.0, 0.0, 0.0, 1.0]);
+    let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
+    frame
+        .layer(
+            LayerSource::Rgba(&red),
+            ColorMeta::linear709(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    frame
+        .upscale(ephekta::UpscaleOptions::new([8, 8]))
+        .expect("upscale");
+    // Second upscale is still rejected, as before.
+    assert!(frame.upscale(ephekta::UpscaleOptions::new([8, 8])).is_err());
+    frame
+        .effect(ephekta::Effect::Grade {
+            lift: [0.0, 0.5, 0.0],
+            gamma: [1.0; 3],
+            gain: [1.0; 3],
+            saturation: 1.0,
+        })
+        .expect("grade after upscale");
+    let out = frame.finish().expect("finish");
+    assert_eq!(out.size(), [8, 8]);
+    let pixels = out.read_pixels(&fx).expect("readback");
+    assert_eq!(pixels.len(), 64);
+    for px in &pixels {
+        assert!(px[0] > 0.9 && px[1] > 0.4, "{px:?}");
+    }
 }
