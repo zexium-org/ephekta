@@ -11,7 +11,11 @@ metadata and completion fence (`Frame::finish_and_wait` is the
 synchronous form); `Frame::finish_to` writes the finished frame into
 a caller-owned texture (`Rgba16Float` / `Rgba32Float` / `Rgba8Unorm` /
 `Bgra8Unorm`) for presentation or encoding and returns the metadata
-and fence (`Frame::finish_to_and_wait` waits).
+and fence (`Frame::finish_to_and_wait` waits). Recorded operations
+(layers, instances, lighting, effects, TAA, upscale) execute in
+recording order, so effects can be applied per layer by recording
+them between layers; operations after an upscale run at the target
+size.
 
 See [PLAN.md](PLAN.md). Phases 0-6 implemented: compositing, zero-copy
 import, geometry/SDF/OIT, post, lighting/RT/SVGF, hybrid GI,
