@@ -35,13 +35,14 @@ pub use ngpu::api::{
 pub use post::Effect;
 pub use temporal::{TaaOptions, UpscaleOptions};
 
+use std::cell::RefCell;
 use std::fmt;
 use std::time::Duration;
 
 use ngpu::api::{
-    Access, BufferDesc, BufferFlags, BufferKind, ComputePipeline, ComputePipelineDesc, Device,
-    Maintain, NgpuError, PooledTexture, Queue, ResourceAccess, ResourceUse, ShaderDesc, Texture,
-    TextureDesc, TextureFlags, TextureFormat, TextureKind, TexturePool,
+    Access, Buffer, BufferDesc, BufferFlags, BufferKind, ComputePipeline, ComputePipelineDesc,
+    Device, Maintain, NgpuError, PooledTexture, Queue, ResourceAccess, ResourceUse, ShaderDesc,
+    Texture, TextureDesc, TextureFlags, TextureFormat, TextureKind, TexturePool,
 };
 
 /// Default intermediate texture pool budget: sixteen 4K `Rgba16Float` frames.
@@ -316,7 +317,23 @@ pub struct Ephekta {
     history: Option<(PooledTexture, PooledTexture, [u32; 2])>,
     /// TAA history: (resolved, size) of the previous frame.
     taa_history: Option<(PooledTexture, [u32; 2])>,
+    /// Reusable per-frame scratch buffers (params, geometry, lighting).
+    /// An entry is handed out again only after the submission that last
+    /// used it has completed, so a host `write_buffer` into it can never
+    /// race GPU reads from an in-flight frame.
+    scratch_pool: RefCell<Vec<ScratchBuffer>>,
 }
+
+/// One pooled scratch buffer and the last submission that read it.
+struct ScratchBuffer {
+    buffer: Buffer,
+    stride: u32,
+    last_use: Option<SubmissionIndex>,
+}
+
+/// Cap on retained scratch buffers; geometry tile lists alone can
+/// reach tens of MiB, so the largest entries are evicted past this.
+const SCRATCH_POOL_BUDGET: u64 = 128 << 20;
 
 fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
     let source = format!("{}{}", include_str!("shader/geom_common.slang"), entry);
@@ -431,6 +448,7 @@ impl Ephekta {
             )?,
             history: None,
             taa_history: None,
+            scratch_pool: RefCell::new(Vec::new()),
         })
     }
 
@@ -447,13 +465,15 @@ impl Ephekta {
         graph.push(Pass::Clear);
         Ok(Frame {
             fx: self,
-            current_size: desc.size,
             desc,
             graph,
-            ops: Vec::new(),
-            layers_recorded: 0,
-            taa_recorded: false,
-            upscale_recorded: false,
+            layers: Vec::new(),
+            batches: Vec::new(),
+            effects: Vec::new(),
+            scenes: Vec::new(),
+            taa: None,
+            upscale: None,
+            scratch: RefCell::new(Vec::new()),
         })
     }
 
@@ -499,36 +519,35 @@ impl Ephekta {
     pub fn poll(&self) -> Result<()> {
         Ok(self.queue.poll(Maintain::Poll)?)
     }
+
+    /// Scratch buffers currently retained for reuse: `(count, bytes)`.
+    /// Per-frame params/geometry/lighting buffers return here after
+    /// submit instead of being destroyed and recreated every frame;
+    /// an entry is reused only once its last submission completed.
+    #[must_use]
+    pub fn scratch_pool_stats(&self) -> (usize, u64) {
+        let pool = self.scratch_pool.borrow();
+        (
+            pool.len(),
+            pool.iter().map(|entry| entry.buffer.size()).sum(),
+        )
+    }
 }
 
-/// One recorded operation. [`Frame::finish`] executes operations in
-/// exactly the order they were recorded, so effects can sit between
-/// layers (per-layer effects) and geometry/lighting can interleave
-/// with compositing.
-enum FrameOp {
-    Layer(LayerRecord),
-    Instances(geometry::InstanceBatch),
-    Effect(Effect),
-    Lighting(lighting::LightingScene),
-    Taa(TaaOptions),
-    Upscale(UpscaleOptions),
-}
-
-/// Frame being recorded. Operations are stored and encoded at
-/// [`Frame::finish`] in recording order.
+/// Frame being recorded. Layers are stored and encoded at [`Frame::finish`].
 pub struct Frame<'a> {
     fx: &'a mut Ephekta,
     desc: FrameDesc,
-    /// Working size at the current recording point: `desc.size`
-    /// until an upscale is recorded, its target afterwards.
-    /// Coordinates (layer transforms, instance positions) are in
-    /// pixels of the working size at their recording point.
-    current_size: [u32; 2],
     graph: Graph,
-    ops: Vec<FrameOp>,
-    layers_recorded: usize,
-    taa_recorded: bool,
-    upscale_recorded: bool,
+    layers: Vec<LayerRecord>,
+    batches: Vec<geometry::InstanceBatch>,
+    effects: Vec<Effect>,
+    scenes: Vec<lighting::LightingScene>,
+    taa: Option<TaaOptions>,
+    upscale: Option<UpscaleOptions>,
+    /// Scratch buffers allocated for this frame; returned to the
+    /// [`Ephekta`] pool, tagged with the submission fence, at submit.
+    scratch: RefCell<Vec<ScratchBuffer>>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -624,8 +643,7 @@ impl Frame<'_> {
                 return Err(Error::InvalidLayer("crop outside source"));
             }
         }
-        self.layers_recorded += 1;
-        self.ops.push(FrameOp::Layer(record));
+        self.layers.push(record);
         self.graph.push(Pass::Composite);
         Ok(())
     }
@@ -673,8 +691,7 @@ impl Frame<'_> {
     }
 
     /// Record instanced SDF shapes/glyphs (GPU culled, tile binned,
-    /// weighted-blended OIT). Drawn at this point in the recording
-    /// order, over everything recorded before it.
+    /// weighted-blended OIT). Drawn after layers, before output.
     ///
     /// # Errors
     ///
@@ -686,32 +703,31 @@ impl Frame<'_> {
                 return Err(Error::InvalidInstance);
             }
         }
-        self.ops.push(FrameOp::Instances(geometry::InstanceBatch {
+        self.batches.push(geometry::InstanceBatch {
             instances: instances.to_vec(),
             atlas: atlas.cloned(),
-        }));
+        });
         self.graph.push(Pass::Geometry);
         Ok(())
     }
 
-    /// Record a post effect. Applied at this point in the recording
-    /// order: record it between layers for a per-layer effect, or
-    /// after all layers for a full-frame effect.
+    /// Record a post effect. Applied after layers and geometry, in
+    /// recording order, before output conversion.
     ///
     /// # Errors
     ///
     /// Invalid effect parameters.
     pub fn effect(&mut self, effect: Effect) -> Result<()> {
         effect.validate()?;
-        self.ops.push(FrameOp::Effect(effect));
+        self.effects.push(effect);
         self.graph.push(Pass::Post);
         Ok(())
     }
 
     /// Record TAA resolve against the previous frame's resolved
-    /// image (kept in [`Ephekta`]). Applied at this point in the
-    /// recording order. Pair with [`temporal::jitter`].
-    /// History is dropped when the working size changes, or on demand
+    /// image (kept in [`Ephekta`]). Applied after post effects,
+    /// before upscale/output. Pair with [`temporal::jitter`].
+    /// History is dropped when the frame size changes, or on demand
     /// with [`Ephekta::reset_history`] (scene cut / seek).
     ///
     /// # Errors
@@ -719,37 +735,32 @@ impl Frame<'_> {
     /// Invalid options, or TAA already recorded for this frame.
     pub fn taa(&mut self, options: TaaOptions) -> Result<()> {
         options.validate()?;
-        if self.taa_recorded {
+        if self.taa.is_some() {
             return Err(Error::InvalidTemporal);
         }
-        self.taa_recorded = true;
-        self.ops.push(FrameOp::Taa(options));
+        self.taa = Some(options);
         self.graph.push(Pass::Temporal);
         Ok(())
     }
 
-    /// Record spatial upscale to `options.target`. Applied at this
-    /// point in the recording order; operations recorded after it
-    /// run at the target size, and the output frame takes the
+    /// Record spatial upscale to `options.target`. Applied after
+    /// TAA, before output conversion; the output frame takes the
     /// target size.
     ///
     /// # Errors
     ///
-    /// Target outside 1x..=4x per axis of the current working
-    /// size, or upscale already recorded.
+    /// Target outside 1x..=4x per axis, or upscale already recorded.
     pub fn upscale(&mut self, options: UpscaleOptions) -> Result<()> {
-        options.validate(self.current_size)?;
-        if self.upscale_recorded {
+        options.validate(self.desc.size)?;
+        if self.upscale.is_some() {
             return Err(Error::InvalidTemporal);
         }
-        self.upscale_recorded = true;
-        self.current_size = options.target;
-        self.ops.push(FrameOp::Upscale(options));
+        self.upscale = Some(options);
         self.graph.push(Pass::Upscale);
         Ok(())
     }
 
-    fn acquire(&self, label: &'static str, size: [u32; 2]) -> Result<PooledTexture> {
+    fn acquire_sized(&self, label: &'static str, size: [u32; 2]) -> Result<PooledTexture> {
         Ok(self.fx.pool.acquire(&TextureDesc {
             label: Some(label),
             width: size[0].max(1),
@@ -849,10 +860,10 @@ impl Frame<'_> {
         working: PooledTexture,
         effect: &Effect,
     ) -> Result<PooledTexture> {
-        let size = [working.texture().width(), working.texture().height()];
+        let size = self.desc.size;
         let mut simple =
             |mode: u32, params: &[[f32; 4]], aux: Option<&Texture>, lut: &[[f32; 3]]| {
-                let dst = self.acquire("ephekta-post", size)?;
+                let dst = self.acquire("ephekta-post")?;
                 self.encode_post_pass(
                     encoder,
                     &dst,
@@ -868,7 +879,7 @@ impl Frame<'_> {
         match effect {
             Effect::GaussianBlur { sigma } => {
                 let tmp = simple(0, &[[*sigma, 0.0, 0.0, 0.0]], None, &[])?;
-                let dst = self.acquire("ephekta-post", size)?;
+                let dst = self.acquire("ephekta-post")?;
                 self.encode_post_pass(
                     encoder,
                     &dst,
@@ -979,7 +990,7 @@ impl Frame<'_> {
                     if next == [1, 1] && cur_size == [1, 1] {
                         break;
                     }
-                    let dst = self.acquire("ephekta-bloom-down", next)?;
+                    let dst = self.acquire_sized("ephekta-bloom-down", next)?;
                     let (prev, _) = chain.last().ok_or(Error::InvalidEffect)?;
                     self.encode_post_pass(
                         encoder,
@@ -997,7 +1008,7 @@ impl Frame<'_> {
                 // Upsample-accumulate from the smallest level upward.
                 let mut acc = chain.pop().ok_or(Error::InvalidEffect)?;
                 while let Some((level, level_size)) = chain.pop() {
-                    let dst = self.acquire("ephekta-bloom-up", level_size)?;
+                    let dst = self.acquire_sized("ephekta-bloom-up", level_size)?;
                     self.encode_post_pass(
                         encoder,
                         &dst,
@@ -1010,7 +1021,7 @@ impl Frame<'_> {
                     )?;
                     acc = (dst, level_size);
                 }
-                let dst = self.acquire("ephekta-post", size)?;
+                let dst = self.acquire("ephekta-post")?;
                 self.encode_post_pass(
                     encoder,
                     &dst,
@@ -1028,7 +1039,7 @@ impl Frame<'_> {
 
     /// Record a lighting scene: visibility buffer, deferred shading,
     /// soft shadows, reflection/refraction, SVGF denoising. Applied
-    /// at this point in the recording order.
+    /// after layers and geometry, before post effects.
     ///
     /// # Errors
     ///
@@ -1049,11 +1060,11 @@ impl Frame<'_> {
         for light in lights {
             light.validate()?;
         }
-        self.ops.push(FrameOp::Lighting(lighting::LightingScene {
+        self.scenes.push(lighting::LightingScene {
             quads: quads.to_vec(),
             lights: lights.to_vec(),
             options,
-        }));
+        });
         self.graph.push(Pass::Lighting);
         Ok(())
     }
@@ -1080,7 +1091,7 @@ impl Frame<'_> {
         working: PooledTexture,
         scene: &lighting::LightingScene,
     ) -> Result<PooledTexture> {
-        let [w, h] = [working.texture().width(), working.texture().height()];
+        let [w, h] = self.desc.size;
         if scene.quads.is_empty() {
             return Ok(working);
         }
@@ -1118,7 +1129,7 @@ impl Frame<'_> {
         let light_count = u32::try_from(scene.lights.len()).map_err(|_| Error::InvalidLighting)?;
         let samples = scene.options.shadow_samples.clamp(1, 64);
 
-        let vis = self.acquire("ephekta-visibility", [w, h])?;
+        let vis = self.acquire("ephekta-visibility")?;
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-lighting"));
             pass.set_pipeline(&self.fx.light_visibility);
@@ -1138,7 +1149,7 @@ impl Frame<'_> {
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
 
-        let shaded = self.acquire("ephekta-shaded", [w, h])?;
+        let shaded = self.acquire("ephekta-shaded")?;
         let shade_ids = [
             shaded
                 .texture()
@@ -1207,9 +1218,9 @@ impl Frame<'_> {
         let mut current = shaded;
         if scene.options.temporal_alpha < 1.0
             && let Some((history, history_vis, history_size)) = self.fx.history.take()
-            && history_size == [w, h]
+            && history_size == self.desc.size
         {
-            let dst = self.acquire("ephekta-temporal", [w, h])?;
+            let dst = self.acquire("ephekta-temporal")?;
             let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
             pass.set_pipeline(&self.fx.light_temporal);
             pass.set_bindings(
@@ -1246,7 +1257,7 @@ impl Frame<'_> {
             current = dst;
         }
         for iteration in 0..scene.options.denoise_iterations {
-            let dst = self.acquire("ephekta-atrous", [w, h])?;
+            let dst = self.acquire("ephekta-atrous")?;
             let mut pass = encoder.begin_compute_pass(Some("ephekta-atrous"));
             pass.set_pipeline(&self.fx.light_atrous);
             pass.set_bindings(
@@ -1274,7 +1285,7 @@ impl Frame<'_> {
         }
         // Retain for next frame's temporal accumulation; return a
         // copy so the pooled history textures stay checked out.
-        let out = self.acquire("ephekta-lit", [w, h])?;
+        let out = self.acquire("ephekta-lit")?;
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-lit-copy"));
             pass.set_pipeline(&self.fx.light_temporal);
@@ -1307,7 +1318,7 @@ impl Frame<'_> {
             ]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
-        self.fx.history = Some((current, vis, [w, h]));
+        self.fx.history = Some((current, vis, self.desc.size));
         Ok(out)
     }
 
@@ -1400,7 +1411,20 @@ impl Frame<'_> {
 
     #[must_use]
     pub const fn layer_count(&self) -> usize {
-        self.layers_recorded
+        self.layers.len()
+    }
+
+    fn acquire(&self, label: &'static str) -> Result<PooledTexture> {
+        let [w, h] = self.desc.size;
+        Ok(self.fx.pool.acquire(&TextureDesc {
+            label: Some(label),
+            width: w,
+            height: h,
+            format: TextureFormat::Rgba16Float,
+            kind: TextureKind::DirectInterpolated,
+            flags: TextureFlags::COPY_SRC,
+            mip_levels: 1,
+        })?)
     }
 
     /// One temporal-shader pass: mode 0 TAA resolve, mode 1 upscale.
@@ -1455,7 +1479,7 @@ impl Frame<'_> {
         working_read_id: ngpu::api::BindlessId,
         size: [u32; 2],
     ) -> Result<PooledTexture> {
-        let out = self.acquire("ephekta-output", size)?;
+        let out = self.acquire_sized("ephekta-output", size)?;
         self.encode_output_to(encoder, working, working_read_id, out.texture(), size)?;
         Ok(out)
     }
@@ -1506,19 +1530,68 @@ impl Frame<'_> {
         Ok(())
     }
 
-    fn storage_buffer(
-        &self,
-        label: &'static str,
-        bytes: u64,
-        stride: u32,
-    ) -> Result<ngpu::api::Buffer> {
-        Ok(self.fx.device.create_buffer(&BufferDesc {
-            label: Some(label),
-            size: bytes.max(16),
-            kind: BufferKind::Scattered,
-            element_stride: Some(stride),
-            flags: BufferFlags::COPY_SRC,
-        })?)
+    /// Scratch buffer of at least `bytes`, reused from the pool when a
+    /// completed entry fits (best fit, same element stride); otherwise
+    /// newly created. Either way it is held by this frame until submit
+    /// and then returned to the pool tagged with the frame's fence, so
+    /// buffers are never shared between passes of one frame nor reused
+    /// while an earlier frame may still read them.
+    fn storage_buffer(&self, label: &'static str, bytes: u64, stride: u32) -> Result<Buffer> {
+        let bytes = bytes.max(16);
+        let reused = {
+            let mut pool = self.fx.scratch_pool.borrow_mut();
+            let best = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.stride == stride
+                        && entry.buffer.size() >= bytes
+                        && entry
+                            .last_use
+                            .is_none_or(|fence| self.fx.queue.is_complete(fence))
+                })
+                .min_by_key(|(_, entry)| entry.buffer.size())
+                .map(|(index, _)| index);
+            best.map(|index| pool.swap_remove(index).buffer)
+        };
+        let buffer = match reused {
+            Some(buffer) => buffer,
+            None => self.fx.device.create_buffer(&BufferDesc {
+                label: Some(label),
+                size: bytes,
+                kind: BufferKind::Scattered,
+                element_stride: Some(stride),
+                flags: BufferFlags::COPY_SRC,
+            })?,
+        };
+        self.scratch.borrow_mut().push(ScratchBuffer {
+            buffer: buffer.clone(),
+            stride,
+            last_use: None,
+        });
+        Ok(buffer)
+    }
+
+    /// Return this frame's scratch buffers to the pool after submit,
+    /// tagged with `fence` so reuse waits for GPU completion.
+    fn release_scratch(&self, fence: SubmissionIndex) {
+        let mut pool = self.fx.scratch_pool.borrow_mut();
+        for mut entry in self.scratch.borrow_mut().drain(..) {
+            entry.last_use = Some(fence);
+            pool.push(entry);
+        }
+        // Evict the largest entries past the retained-bytes budget.
+        while pool.iter().map(|entry| entry.buffer.size()).sum::<u64>() > SCRATCH_POOL_BUDGET {
+            let Some(largest) = pool
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| entry.buffer.size())
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            pool.swap_remove(largest);
+        }
     }
 
     fn buffer_id(
@@ -1538,7 +1611,7 @@ impl Frame<'_> {
         working: &PooledTexture,
         batch: &geometry::InstanceBatch,
     ) -> Result<()> {
-        let [w, h] = [working.texture().width(), working.texture().height()];
+        let [w, h] = self.desc.size;
         let count = u32::try_from(batch.instances.len()).map_err(|_| Error::InvalidInstance)?;
         if count == 0 {
             return Ok(());
@@ -1564,8 +1637,8 @@ impl Frame<'_> {
         let tile_count = self.storage_buffer("ephekta-tile-count", u64::from(tiles) * 4, 4)?;
         let tile_start = self.storage_buffer("ephekta-tile-start", u64::from(tiles) * 4, 4)?;
         let tile_list = self.storage_buffer("ephekta-tile-list", capacity * 4, 4)?;
-        let accum = self.acquire("ephekta-oit-accum", [w, h])?;
-        let reveal = self.acquire("ephekta-oit-reveal", [w, h])?;
+        let accum = self.acquire("ephekta-oit-accum")?;
+        let reveal = self.acquire("ephekta-oit-reveal")?;
 
         let inst_id = Self::buffer_id(&instances, ResourceAccess::Read, "instances")?;
         let vis_id = Self::buffer_id(&visible, ResourceAccess::ReadWrite, "visible")?;
@@ -1685,12 +1758,11 @@ impl Frame<'_> {
 
     /// Size of the finished frame: the upscale target when recorded,
     /// otherwise the frame size.
-    const fn final_size(&self) -> [u32; 2] {
-        self.current_size
+    fn final_size(&self) -> [u32; 2] {
+        self.upscale.map_or(self.desc.size, |o| o.target)
     }
 
-    /// Finish the frame: clear, execute recorded operations in
-    /// recording order, convert to the
+    /// Finish the frame: clear, composite layers in order, convert to the
     /// output space, submit, and return the output texture with its
     /// metadata and completion fence. This does **not** wait for the GPU:
     /// several frames may be in flight at once (preview + export, or
@@ -1773,196 +1845,164 @@ impl Frame<'_> {
         Ok(out)
     }
 
-    /// Encode one layer composite into `working` (current size).
-    /// The params buffer is retained by the caller until submit.
-    #[expect(clippy::cast_precision_loss)]
-    fn encode_layer(
-        &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &PooledTexture,
-        layer: &LayerRecord,
-        retained: &mut Vec<ngpu::api::Buffer>,
-    ) -> Result<()> {
-        let [w, h] = [working.texture().width(), working.texture().height()];
-        let working_id = working
-            .texture()
-            .bindless_id(ResourceAccess::Write, 0)
-            .ok_or(Error::MissingBindlessId("working"))?;
-        // Layer parameters (23 words) exceed ngpu's 8 push-constant
-        // user slots, so each layer gets a params buffer (same
-        // pattern as the post pass).
-        let t = layer.transform;
-        let crop = t.crop.unwrap_or(CropRect {
-            origin: [0.0, 0.0],
-            size: [layer.src_size[0] as f32, layer.src_size[1] as f32],
-        });
-        let words = [
-            w,
-            h,
-            layer.src_size[0],
-            layer.src_size[1],
-            layer.mode,
-            matrix_code(layer.meta.matrix),
-            match layer.meta.range {
-                Range::Limited => 0,
-                Range::Full => 1,
-            },
-            transfer_code(layer.meta.transfer),
-            primaries_code(layer.meta.primaries),
-            match self.desc.working {
-                WorkingSpace::Linear709 => 0,
-                WorkingSpace::Linear2020 => 1,
-            },
-            layer.blend.code(),
-            layer.opacity.to_bits(),
-            t.translate[0].to_bits(),
-            t.translate[1].to_bits(),
-            t.scale[0].to_bits(),
-            t.scale[1].to_bits(),
-            t.rotation.to_bits(),
-            t.anchor[0].to_bits(),
-            t.anchor[1].to_bits(),
-            crop.origin[0].to_bits(),
-            crop.origin[1].to_bits(),
-            crop.size[0].to_bits(),
-            crop.size[1].to_bits(),
-        ];
-        let params =
-            self.storage_buffer("ephekta-composite-params", (words.len() * 4) as u64, 4)?;
-        let mut raw = Vec::with_capacity(words.len() * 4);
-        for word in words {
-            raw.extend_from_slice(&word.to_le_bytes());
-        }
-        self.fx.queue.write_buffer(&params, 0, &raw)?;
-        let mut ids = [working_id; 5];
-        for (slot, plane) in ids.iter_mut().skip(1).take(3).zip(&layer.planes) {
-            *slot = plane
-                .bindless_id(ResourceAccess::Read, 0)
-                .ok_or(Error::MissingBindlessId("layer plane"))?;
-        }
-        ids[4] = Self::buffer_id(&params, ResourceAccess::Read, "composite params")?;
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-composite"));
-        pass.set_pipeline(&self.fx.composite);
-        pass.set_bindings(&ids, &[]);
-        let mut uses = vec![
-            ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
-            ResourceUse::buffer(&params, Access::READ),
-        ];
-        uses.extend(
-            layer
-                .planes
-                .iter()
-                .map(|plane| ResourceUse::texture(plane, Access::READ | Access::SAMPLED)),
-        );
-        pass.declare_uses(&uses);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        drop(pass);
-        retained.push(params);
-        Ok(())
-    }
-
-    /// TAA resolve at the current working size; retains the resolved
-    /// image as next frame's history.
-    fn encode_taa(
-        &mut self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        mut working: PooledTexture,
-        options: TaaOptions,
-    ) -> Result<PooledTexture> {
-        let size = [working.texture().width(), working.texture().height()];
-        let history = match self.fx.taa_history.take() {
-            Some((texture, history_size)) if history_size == size => Some(texture),
-            _ => None,
-        };
-        if let Some(history) = history {
-            let resolved = self.acquire("ephekta-taa", size)?;
-            self.encode_temporal(
-                encoder,
-                &resolved,
-                size,
-                working.texture(),
-                history.texture(),
-                0,
-                options.current_weight,
-                0.0,
-            )?;
-            working = resolved;
-        }
-        // Retain a copy as next frame's history (post mode 12
-        // with scale 0 is an exact copy).
-        let copy = self.acquire("ephekta-taa-history", size)?;
-        self.encode_post_pass(
-            encoder,
-            &copy,
-            size,
-            working.texture(),
-            working.texture(),
-            &[[0.0; 4]],
-            &[],
-            12,
-        )?;
-        self.fx.taa_history = Some((copy, size));
-        Ok(working)
-    }
-
+    #[expect(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {
         let [w, h] = self.desc.size;
-        let mut working = self.acquire("ephekta-working", self.desc.size)?;
+        let mut working = self.acquire("ephekta-working")?;
         let working_id = working
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
+
+        // Layer parameters (23 words) exceed ngpu's 8 push-constant
+        // user slots, so each layer gets a params buffer (same pattern
+        // as the post pass). Buffers stay alive until after submit.
+        let working_code = match self.desc.working {
+            WorkingSpace::Linear709 => 0,
+            WorkingSpace::Linear2020 => 1,
+        };
+        let mut layer_params = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let t = layer.transform;
+            let crop = t.crop.unwrap_or(CropRect {
+                origin: [0.0, 0.0],
+                size: [layer.src_size[0] as f32, layer.src_size[1] as f32],
+            });
+            let words = [
+                w,
+                h,
+                layer.src_size[0],
+                layer.src_size[1],
+                layer.mode,
+                matrix_code(layer.meta.matrix),
+                match layer.meta.range {
+                    Range::Limited => 0,
+                    Range::Full => 1,
+                },
+                transfer_code(layer.meta.transfer),
+                primaries_code(layer.meta.primaries),
+                working_code,
+                layer.blend.code(),
+                layer.opacity.to_bits(),
+                t.translate[0].to_bits(),
+                t.translate[1].to_bits(),
+                t.scale[0].to_bits(),
+                t.scale[1].to_bits(),
+                t.rotation.to_bits(),
+                t.anchor[0].to_bits(),
+                t.anchor[1].to_bits(),
+                crop.origin[0].to_bits(),
+                crop.origin[1].to_bits(),
+                crop.size[0].to_bits(),
+                crop.size[1].to_bits(),
+            ];
+            let params =
+                self.storage_buffer("ephekta-composite-params", (words.len() * 4) as u64, 4)?;
+            let mut raw = Vec::with_capacity(words.len() * 4);
+            for word in words {
+                raw.extend_from_slice(&word.to_le_bytes());
+            }
+            self.fx.queue.write_buffer(&params, 0, &raw)?;
+            layer_params.push(params);
+        }
 
         let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-clear"));
+            let mut pass = encoder.begin_compute_pass(Some("ephekta"));
             pass.set_pipeline(&self.fx.clear);
             pass.set_bindings(&[working_id], &[w, h]);
             pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
 
-        // Execute in recording order. Params buffers stay alive
-        // until after submit.
-        let mut retained = Vec::new();
-        for op in std::mem::take(&mut self.ops) {
-            match op {
-                FrameOp::Layer(layer) => {
-                    self.encode_layer(&mut encoder, &working, &layer, &mut retained)?;
+            for (layer, params) in self.layers.iter().zip(&layer_params) {
+                let mut ids = [working_id; 5];
+                for (slot, plane) in ids.iter_mut().skip(1).take(3).zip(&layer.planes) {
+                    *slot = plane
+                        .bindless_id(ResourceAccess::Read, 0)
+                        .ok_or(Error::MissingBindlessId("layer plane"))?;
                 }
-                FrameOp::Instances(batch) => {
-                    self.encode_geometry(&mut encoder, &working, &batch)?;
-                }
-                FrameOp::Lighting(scene) => {
-                    working = self.encode_lighting(&mut encoder, working, &scene)?;
-                }
-                FrameOp::Effect(effect) => {
-                    working = self.apply_effect(&mut encoder, working, &effect)?;
-                }
-                FrameOp::Taa(options) => {
-                    working = self.encode_taa(&mut encoder, working, options)?;
-                }
-                FrameOp::Upscale(options) => {
-                    let size = [working.texture().width(), working.texture().height()];
-                    if options.target != size {
-                        let dst = self.acquire("ephekta-upscale", options.target)?;
-                        self.encode_temporal(
-                            &mut encoder,
-                            &dst,
-                            options.target,
-                            working.texture(),
-                            working.texture(),
-                            1,
-                            1.0,
-                            options.sharpness,
-                        )?;
-                        working = dst;
-                    }
-                }
+                ids[4] = Self::buffer_id(params, ResourceAccess::Read, "composite params")?;
+                pass.set_pipeline(&self.fx.composite);
+                pass.set_bindings(&ids, &[]);
+                let mut uses = vec![
+                    ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
+                    ResourceUse::buffer(params, Access::READ),
+                ];
+                uses.extend(
+                    layer
+                        .planes
+                        .iter()
+                        .map(|plane| ResourceUse::texture(plane, Access::READ | Access::SAMPLED)),
+                );
+                pass.declare_uses(&uses);
+                pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
         }
-        let final_size = [working.texture().width(), working.texture().height()];
-        debug_assert_eq!(final_size, self.current_size);
+
+        for batch in std::mem::take(&mut self.batches) {
+            self.encode_geometry(&mut encoder, &working, &batch)?;
+        }
+
+        for scene in std::mem::take(&mut self.scenes) {
+            working = self.encode_lighting(&mut encoder, working, &scene)?;
+        }
+
+        for effect in std::mem::take(&mut self.effects) {
+            working = self.apply_effect(&mut encoder, working, &effect)?;
+        }
+
+        if let Some(options) = self.taa {
+            let history = match self.fx.taa_history.take() {
+                Some((texture, size)) if size == self.desc.size => Some(texture),
+                _ => None,
+            };
+            if let Some(history) = history {
+                let resolved = self.acquire("ephekta-taa")?;
+                self.encode_temporal(
+                    &mut encoder,
+                    &resolved,
+                    self.desc.size,
+                    working.texture(),
+                    history.texture(),
+                    0,
+                    options.current_weight,
+                    0.0,
+                )?;
+                working = resolved;
+            }
+            // Retain a copy as next frame's history (post mode 12
+            // with scale 0 is an exact copy).
+            let copy = self.acquire("ephekta-taa-history")?;
+            self.encode_post_pass(
+                &mut encoder,
+                &copy,
+                self.desc.size,
+                working.texture(),
+                working.texture(),
+                &[[0.0; 4]],
+                &[],
+                12,
+            )?;
+            self.fx.taa_history = Some((copy, self.desc.size));
+        }
+
+        let mut final_size = self.desc.size;
+        let upscale = self.upscale.filter(|o| o.target != self.desc.size);
+        if let Some(options) = upscale {
+            let dst = self.acquire_sized("ephekta-upscale", options.target)?;
+            self.encode_temporal(
+                &mut encoder,
+                &dst,
+                options.target,
+                working.texture(),
+                working.texture(),
+                1,
+                1.0,
+                options.sharpness,
+            )?;
+            working = dst;
+            final_size = options.target;
+        }
 
         let working_read_id = working
             .texture()
@@ -1975,6 +2015,7 @@ impl Frame<'_> {
             // the working texture is pooled, the target is not.
             self.encode_output_to(&mut encoder, &working, working_read_id, target, final_size)?;
             let fence = self.fx.queue.submit([encoder.finish()?])?;
+            self.release_scratch(fence);
             return Ok(Finished {
                 texture: None,
                 size: final_size,
@@ -1985,6 +2026,7 @@ impl Frame<'_> {
 
         if matches!(self.desc.output, Output::Linear) {
             let fence = self.fx.queue.submit([encoder.finish()?])?;
+            self.release_scratch(fence);
             return Ok(Finished {
                 texture: Some(working),
                 size: final_size,
@@ -1995,6 +2037,7 @@ impl Frame<'_> {
 
         let out = self.encode_output(&mut encoder, &working, working_read_id, final_size)?;
         let fence = self.fx.queue.submit([encoder.finish()?])?;
+        self.release_scratch(fence);
         Ok(Finished {
             texture: Some(out),
             size: final_size,
