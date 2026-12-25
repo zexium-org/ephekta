@@ -12,10 +12,12 @@
 //!   intersection in compute. Runs identically on lavapipe, WARP, and
 //!   Metal, and is the CI reference path.
 //! - [`ShadowMode::RayQuery`]: ngpu BLAS/TLAS + inline `RayQuery`.
-//!   Opt-in only: the ngpu DX12 ray-query access violation is still
-//!   undiagnosed (diagnostics merged, root cause open), so this path
-//!   is never selected implicitly and errors when the adapter lacks
-//!   `RAY_QUERY` instead of falling back silently.
+//!   Selected explicitly only, and errors when the adapter lacks
+//!   `RAY_QUERY` instead of falling back silently. The earlier ngpu
+//!   DX12 ray-query access violation was traced to a pending-deletion
+//!   lifetime bug and fixed in ngpu #73; whether WARP is clean is
+//!   judged by the `ray_query_shadow` CI test, which runs wherever
+//!   the adapter reports `RAY_QUERY` (see README Testing).
 //!
 //! Hybrid GI (Phase 6, item 9): emissive quads act as area lights.
 //! Each shaded pixel gathers irradiance from every other emissive

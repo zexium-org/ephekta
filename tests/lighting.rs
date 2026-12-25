@@ -1,14 +1,13 @@
 //! Phase 5 lighting GPU tests. Skipped without an adapter and on
 //! the Apple Paravirtual device (see `tests/common`); CI sets
-//! `EPHEKTA_REQUIRE_GPU=1`. Ray-query path is opt-in via
-//! `EPHEKTA_RT=1` (ngpu DX12 ray-query AV is undiagnosed).
+//! `EPHEKTA_REQUIRE_GPU=1`. The ray-query test lives in
+//! `tests/gpu.rs` so the lavapipe CI job (which runs only that
+//! file) exercises it too.
 
 mod common;
 
 use common::gpu;
-use ephekta::{
-    Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, ShadowMode, ToneMap, WorkingSpace,
-};
+use ephekta::{Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, ToneMap, WorkingSpace};
 
 fn desc() -> FrameDesc {
     FrameDesc {
@@ -81,22 +80,6 @@ fn temporal_accumulation_is_stable() {
     let a = first[32 * 64 + 32][0];
     let b = second[32 * 64 + 32][0];
     assert!((a - b).abs() < 0.05, "temporal drift {a} -> {b}");
-}
-
-#[test]
-fn ray_query_opt_in() {
-    if std::env::var_os("EPHEKTA_RT").is_none() {
-        return;
-    }
-    let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let quads = [LitQuad::new([32.0, 32.0, 10.0], [20.0, 20.0], [1.0; 3])];
-    let options = LightingOptions {
-        shadow_mode: ShadowMode::RayQuery,
-        ..LightingOptions::default()
-    };
-    let px = render(&mut fx, &quads, &[sun()], options);
-    assert!(px[32 * 64 + 32][0] > 0.5);
 }
 
 #[test]
