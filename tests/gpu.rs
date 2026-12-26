@@ -2,6 +2,14 @@
 //! Skipped without an adapter and on the Apple Paravirtual device
 //! (see `tests/common`); CI sets `EPHEKTA_REQUIRE_GPU=1`.
 
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::duplicate_mod,
+        reason = "each lavapipe-included test file declares `mod common`"
+    )
+)]
+
 use std::time::Duration;
 
 use ephekta::ngpu::api::{
@@ -10,6 +18,25 @@ use ephekta::ngpu::api::{
 };
 
 mod common;
+
+// The lavapipe CI job runs only `--test gpu` (on Linux), so pull the
+// other GPU test files in as modules there; otherwise post, lighting,
+// phase 6, and history-reset tests never run on lavapipe. The Linux
+// gate keeps Windows/macOS from running them twice, since their own
+// test binaries already run there. On plain Linux without an adapter
+// the included copies skip like the originals.
+#[cfg(target_os = "linux")]
+#[path = "history_reset.rs"]
+mod history_reset;
+#[cfg(target_os = "linux")]
+#[path = "lighting.rs"]
+mod lighting;
+#[cfg(target_os = "linux")]
+#[path = "phase6.rs"]
+mod phase6;
+#[cfg(target_os = "linux")]
+#[path = "post.rs"]
+mod post;
 
 use common::gpu;
 use ephekta::reference;
