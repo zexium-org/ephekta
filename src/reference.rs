@@ -300,17 +300,33 @@ pub fn encode(rgb: [f32; 3], working: WorkingSpace, output: Output, op: ToneMap)
     let op = op.resolve(output);
     match output {
         Output::Linear => rgb,
-        Output::SdrSrgb => {
+        Output::SdrSrgb | Output::SdrBt709 | Output::SdrSrgbLimited | Output::SdrBt709Limited => {
             let mapped = tone_map(
                 convert_primaries(rgb, working_primaries(working), WorkingSpace::Linear709),
                 op,
             );
+            let bt709 = matches!(output, Output::SdrBt709 | Output::SdrBt709Limited);
+            let limited = matches!(output, Output::SdrSrgbLimited | Output::SdrBt709Limited);
             mapped.map(|v| {
                 let v = v.clamp(0.0, 1.0);
-                if v <= 0.003_130_8 {
+                let encoded = if bt709 {
+                    // BT.709 OETF; inverse of the `Transfer::Bt709`
+                    // branch in `to_linear`.
+                    if v < 0.018 {
+                        v * 4.5
+                    } else {
+                        1.099f32.mul_add(v.powf(0.45), -0.099)
+                    }
+                } else if v <= 0.003_130_8 {
                     v * 12.92
                 } else {
                     1.055f32.mul_add(v.powf(1.0 / 2.4), -0.055)
+                };
+                if limited {
+                    // 16..=235 of the 8-bit range, as a ratio.
+                    (219.0f32.mul_add(encoded, 16.0)) / 255.0
+                } else {
+                    encoded
                 }
             })
         }
@@ -474,6 +490,9 @@ mod tests {
         let rgb = [0.8, 0.4, 0.2];
         for (output, explicit) in [
             (Output::SdrSrgb, ToneMap::Aces),
+            (Output::SdrBt709, ToneMap::Aces),
+            (Output::SdrSrgbLimited, ToneMap::Aces),
+            (Output::SdrBt709Limited, ToneMap::Aces),
             (Output::HdrPq, ToneMap::None),
             (Output::HdrHlg, ToneMap::None),
         ] {
@@ -483,6 +502,89 @@ mod tests {
                 "{output:?}"
             );
         }
+    }
+
+    #[test]
+    fn bt709_and_limited_encode_code_values() {
+        let black = [0.0, 0.0, 0.0];
+        let white = [1.0, 1.0, 1.0];
+        // Full-range BT.709: black 0, white 1, mid follows the OETF
+        // and round-trips through `to_linear`.
+        close(
+            encode(
+                black,
+                WorkingSpace::Linear709,
+                Output::SdrBt709,
+                ToneMap::None,
+            ),
+            black,
+            1e-6,
+        );
+        close(
+            encode(
+                white,
+                WorkingSpace::Linear709,
+                Output::SdrBt709,
+                ToneMap::None,
+            ),
+            white,
+            1e-6,
+        );
+        let mid = encode(
+            [0.18, 0.5, 0.01],
+            WorkingSpace::Linear709,
+            Output::SdrBt709,
+            ToneMap::None,
+        );
+        close(to_linear(mid, Transfer::Bt709), [0.18, 0.5, 0.01], 1e-5);
+        // BT.709 transfer differs from sRGB at mid gray (darker here).
+        let srgb_mid = encode(
+            [0.18; 3],
+            WorkingSpace::Linear709,
+            Output::SdrSrgb,
+            ToneMap::None,
+        );
+        assert!(mid[0] < srgb_mid[0], "{mid:?} vs {srgb_mid:?}");
+        // Limited range: black at 16/255, white at 235/255, and
+        // nothing outside that band even for out-of-range input.
+        for output in [Output::SdrSrgbLimited, Output::SdrBt709Limited] {
+            close(
+                encode(black, WorkingSpace::Linear709, output, ToneMap::None),
+                [16.0 / 255.0; 3],
+                1e-6,
+            );
+            close(
+                encode(white, WorkingSpace::Linear709, output, ToneMap::None),
+                [235.0 / 255.0; 3],
+                1e-6,
+            );
+            for v in [-1.0, 0.0, 0.25, 0.5, 1.0, 4.0] {
+                let out = encode([v; 3], WorkingSpace::Linear709, output, ToneMap::None);
+                assert!(
+                    out.iter()
+                        .all(|c| (16.0 / 255.0..=235.0 / 255.0).contains(c)),
+                    "{output:?} at {v}: {out:?}"
+                );
+            }
+        }
+        // Limited is exactly the full-range value scaled into band.
+        let full = encode(
+            [0.18, 0.5, 0.01],
+            WorkingSpace::Linear709,
+            Output::SdrBt709,
+            ToneMap::None,
+        );
+        let limited = encode(
+            [0.18, 0.5, 0.01],
+            WorkingSpace::Linear709,
+            Output::SdrBt709Limited,
+            ToneMap::None,
+        );
+        close(
+            limited,
+            full.map(|v| 219.0f32.mul_add(v, 16.0) / 255.0),
+            1e-6,
+        );
     }
 
     #[test]

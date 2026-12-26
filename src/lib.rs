@@ -1873,6 +1873,9 @@ impl Frame<'_> {
                 Output::HdrPq => 1,
                 Output::HdrHlg => 2,
                 Output::Linear => 3,
+                Output::SdrBt709 => 4,
+                Output::SdrSrgbLimited => 5,
+                Output::SdrBt709Limited => 6,
             },
             match self.desc.tone_map.resolve(self.desc.output) {
                 ToneMap::Aces => 0,
@@ -2771,8 +2774,58 @@ mod tests {
     }
 
     #[test]
+    fn sdr_output_meta_matches_written_signal() {
+        for (output, preset, range, transfer) in [
+            (
+                Output::SdrSrgb,
+                ColorMeta::srgb_full(),
+                Range::Full,
+                Transfer::Srgb,
+            ),
+            (
+                Output::SdrBt709,
+                ColorMeta::bt709_rgb_full(),
+                Range::Full,
+                Transfer::Bt709,
+            ),
+            (
+                Output::SdrSrgbLimited,
+                ColorMeta::srgb_limited(),
+                Range::Limited,
+                Transfer::Srgb,
+            ),
+            (
+                Output::SdrBt709Limited,
+                ColorMeta::bt709_rgb_limited(),
+                Range::Limited,
+                Transfer::Bt709,
+            ),
+        ] {
+            let meta = output.meta(WorkingSpace::Linear2020);
+            assert_eq!(meta, preset, "{output:?}");
+            assert_eq!(meta.range, range, "{output:?}");
+            assert_eq!(meta.transfer, transfer, "{output:?}");
+            // RGB texels, never a YCbCr matrix.
+            assert_eq!(meta.matrix, Matrix::Identity, "{output:?}");
+        }
+        assert_eq!(
+            Output::SdrBt709.meta(WorkingSpace::Linear709).primaries,
+            Primaries::Bt709
+        );
+        // The YCbCr input preset is untouched.
+        assert_eq!(ColorMeta::bt709_limited().matrix, Matrix::Bt709);
+    }
+
+    #[test]
     fn tone_map_auto_resolves_by_output() {
         assert_eq!(ToneMap::Auto.resolve(Output::SdrSrgb), ToneMap::Aces);
+        for output in [
+            Output::SdrBt709,
+            Output::SdrSrgbLimited,
+            Output::SdrBt709Limited,
+        ] {
+            assert_eq!(ToneMap::Auto.resolve(output), ToneMap::Aces);
+        }
         assert_eq!(ToneMap::Auto.resolve(Output::HdrPq), ToneMap::None);
         assert_eq!(ToneMap::Auto.resolve(Output::HdrHlg), ToneMap::None);
         assert_eq!(ToneMap::Auto.resolve(Output::Linear), ToneMap::None);

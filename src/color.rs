@@ -263,6 +263,51 @@ impl ColorMeta {
         }
     }
 
+    /// Full-range BT.709 RGB (BT.709 primaries and transfer), as
+    /// written by the SDR output pass. RGB texels, so `Identity`.
+    #[must_use]
+    pub const fn bt709_rgb_full() -> Self {
+        Self {
+            primaries: Primaries::Bt709,
+            transfer: Transfer::Bt709,
+            range: Range::Full,
+            matrix: Matrix::Identity,
+            chroma_siting: ChromaSiting::Center,
+            hdr: None,
+        }
+    }
+
+    /// Limited-range BT.709 RGB: code values occupy 16..=235 of the
+    /// 8-bit range (scaled proportionally at other depths), as
+    /// written by the SDR output pass. Unlike
+    /// [`Self::bt709_limited`] (a YCbCr video signal), this
+    /// describes RGB texels, so the matrix is `Identity`.
+    #[must_use]
+    pub const fn bt709_rgb_limited() -> Self {
+        Self {
+            primaries: Primaries::Bt709,
+            transfer: Transfer::Bt709,
+            range: Range::Limited,
+            matrix: Matrix::Identity,
+            chroma_siting: ChromaSiting::Center,
+            hdr: None,
+        }
+    }
+
+    /// Limited-range sRGB RGB (16..=235 of 8-bit), as written by
+    /// the SDR output pass.
+    #[must_use]
+    pub const fn srgb_limited() -> Self {
+        Self {
+            primaries: Primaries::Srgb,
+            transfer: Transfer::Srgb,
+            range: Range::Limited,
+            matrix: Matrix::Identity,
+            chroma_siting: ChromaSiting::Center,
+            hdr: None,
+        }
+    }
+
     #[must_use]
     pub const fn srgb_full() -> Self {
         Self {
@@ -360,6 +405,16 @@ impl WorkingSpace {
 pub enum Output {
     #[default]
     SdrSrgb,
+    /// SDR with BT.709 primaries and transfer, full-range RGB.
+    /// The broadcast SDR encoding, distinct from sRGB transfer.
+    SdrBt709,
+    /// sRGB transfer in limited-range RGB (16..=235 of 8-bit),
+    /// for receivers that expect a limited-range signal. Alpha
+    /// stays full-range.
+    SdrSrgbLimited,
+    /// BT.709 transfer in limited-range RGB (16..=235 of 8-bit).
+    /// Alpha stays full-range.
+    SdrBt709Limited,
     HdrPq,
     HdrHlg,
     /// No conversion; linear working space as-is (intermediate / verification).
@@ -371,6 +426,9 @@ impl Output {
     pub const fn meta(self, working: WorkingSpace) -> ColorMeta {
         match self {
             Self::SdrSrgb => ColorMeta::srgb_full(),
+            Self::SdrBt709 => ColorMeta::bt709_rgb_full(),
+            Self::SdrSrgbLimited => ColorMeta::srgb_limited(),
+            Self::SdrBt709Limited => ColorMeta::bt709_rgb_limited(),
             // The output pass writes full-range RGB texels, not a
             // limited-range YCbCr signal; the metadata must say so.
             Self::HdrPq => ColorMeta::bt2020_pq_full(),
@@ -404,7 +462,13 @@ impl ToneMap {
     #[must_use]
     pub const fn resolve(self, output: Output) -> Self {
         match (self, output) {
-            (Self::Auto, Output::SdrSrgb) => Self::Aces,
+            (
+                Self::Auto,
+                Output::SdrSrgb
+                | Output::SdrBt709
+                | Output::SdrSrgbLimited
+                | Output::SdrBt709Limited,
+            ) => Self::Aces,
             (Self::Auto, _) => Self::None,
             (explicit, _) => explicit,
         }

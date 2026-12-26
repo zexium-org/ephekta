@@ -1,7 +1,9 @@
 import ngpu_std;
 
 // Working buffer to output: tone map + encode.
-// output: 0=sRGB, 1=PQ, 2=HLG, 3=linear; tonemap: 0=ACES, 1=AgX, 2=none
+// output: 0=sRGB, 1=PQ, 2=HLG, 3=linear, 4=BT.709, 5=sRGB limited,
+// 6=BT.709 limited; tonemap: 0=ACES, 1=AgX, 2=none.
+// Limited outputs scale RGB into 16..=235 of 8-bit; alpha is untouched.
 // working: 0=linear709, 1=linear2020. Working 1.0 = 1000 nits for PQ.
 
 float3 to_709(float3 rgb, uint working) {
@@ -59,11 +61,21 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
     if (id.x >= width || id.y >= height) { return; }
     float4 texel = src.Load(int3(int(id.x), int(id.y), 0));
     float3 rgb = texel.rgb;
-    if (output == 0u) {
+    if (output == 0u || output == 4u || output == 5u || output == 6u) {
         float3 mapped = clamp(tone_map(to_709(rgb, working), tonemap), 0.0, 1.0);
-        float3 low = mapped * 12.92;
-        float3 high = 1.055 * pow(mapped, float3(1.0 / 2.4)) - 0.055;
-        rgb = select(mapped <= 0.0031308, low, high);
+        if (output == 4u || output == 6u) {
+            // BT.709 OETF.
+            float3 low = mapped * 4.5;
+            float3 high = 1.099 * pow(mapped, float3(0.45)) - 0.099;
+            rgb = select(mapped < 0.018, low, high);
+        } else {
+            float3 low = mapped * 12.92;
+            float3 high = 1.055 * pow(mapped, float3(1.0 / 2.4)) - 0.055;
+            rgb = select(mapped <= 0.0031308, low, high);
+        }
+        if (output == 5u || output == 6u) {
+            rgb = (16.0 + 219.0 * rgb) / 255.0;
+        }
     } else if (output == 1u) {
         float3 mapped = max(tone_map(to_2020(rgb, working), tonemap), 0.0);
         float3 y = pow(mapped * 0.1, float3(0.15930176));
