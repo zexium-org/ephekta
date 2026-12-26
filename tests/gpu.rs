@@ -338,6 +338,49 @@ fn srgb_output_with_aces_matches_reference() {
     }
 }
 
+#[test]
+fn bt709_and_limited_outputs_match_reference() {
+    let Some((device, queue)) = gpu() else { return };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let linear = [0.18, 0.5, 0.01];
+    let texture = solid_texture(&device, &queue, [linear[0], linear[1], linear[2], 1.0]);
+    for (output, meta) in [
+        (Output::SdrBt709, ColorMeta::bt709_rgb_full()),
+        (Output::SdrSrgbLimited, ColorMeta::srgb_limited()),
+        (Output::SdrBt709Limited, ColorMeta::bt709_rgb_limited()),
+    ] {
+        let desc = FrameDesc::new([4, 4])
+            .with_output(output)
+            .with_tone_map(ToneMap::None);
+        let mut frame = fx.begin(desc).expect("begin");
+        frame
+            .layer(
+                LayerSource::Rgba(&texture),
+                ColorMeta::linear709(),
+                Transform::identity(),
+                Blend::Normal,
+                1.0,
+            )
+            .expect("layer");
+        let out = frame.finish().expect("finish");
+        assert_eq!(out.meta(), meta, "{output:?}");
+        let pixels = out.read_pixels(&fx).expect("readback");
+        let expected = reference::encode(linear, WorkingSpace::Linear709, output, ToneMap::None);
+        for px in &pixels {
+            assert_close(*px, expected, 5e-3);
+            assert!((px[3] - 1.0).abs() < 5e-3, "alpha stays full: {px:?}");
+            if matches!(output, Output::SdrSrgbLimited | Output::SdrBt709Limited) {
+                assert!(
+                    px[..3]
+                        .iter()
+                        .all(|c| (16.0 / 255.0 - 5e-3..=235.0 / 255.0 + 5e-3).contains(c)),
+                    "{output:?} outside limited band: {px:?}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn import_rejects_bogus_dma_buf_gracefully() {
