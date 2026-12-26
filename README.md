@@ -21,6 +21,58 @@ See [PLAN.md](PLAN.md). Phases 0-6 implemented: compositing, zero-copy
 import, geometry/SDF/OIT, post, lighting/RT/SVGF, hybrid GI,
 depth of field / motion blur, TAA + spatial upscale.
 
+## Usage
+
+```rust
+use ephekta::ngpu::api::{
+    Device, Instance, RequestAdapterOptions, RuntimeDescriptor, TextureDesc,
+    TextureFlags, TextureFormat, TextureKind,
+};
+use ephekta::{Blend, ColorMeta, Ephekta, FrameDesc, LayerSource, Transform};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let instance = Instance::new()?;
+    let adapter = instance.request_adapter(&RequestAdapterOptions::default())?;
+    let (device, queue) = Device::new(
+        adapter.request_runtime(&RuntimeDescriptor::default())?,
+    )?;
+    let mut fx = Ephekta::new(&device, &queue)?;
+
+    // A caller-owned ngpu texture (decoder output, uploaded image,
+    // ...); its color metadata travels with it.
+    let texture = device.create_texture(&TextureDesc {
+        label: Some("source"),
+        width: 1280,
+        height: 720,
+        format: TextureFormat::Rgba8Unorm,
+        kind: TextureKind::DirectInterpolated,
+        flags: TextureFlags::COPY_SRC,
+        mip_levels: 1,
+    })?;
+    let mut frame = fx.begin(FrameDesc::new([1920, 1080]))?;
+    frame.layer(
+        LayerSource::Rgba(&texture),
+        ColorMeta::srgb_full(),
+        Transform::fit_contain([1920, 1080], [1280.0, 720.0]),
+        Blend::Normal,
+        1.0,
+    )?;
+    // Submits without waiting; `out.texture()`, `out.meta()`, and
+    // `out.fence()` describe the finished frame.
+    let out = frame.finish()?;
+    out.wait(&fx)?;
+    Ok(())
+}
+```
+
+Public enums and the option/description structs are
+`#[non_exhaustive]`: construct structs through their constructors
+and `with_*` methods (fields stay public for reading and
+adjustment) and match enums with a wildcard arm, so new variants
+and fields are non-breaking. `ephekta::ngpu` re-exports the ngpu
+this crate was built against; it deliberately tracks ngpu's latest
+main with no version pin, so ngpu API changes flow through.
+
 ## Testing
 
 GPU tests (`tests/gpu.rs`, `tests/lighting.rs`, `tests/phase6.rs`,

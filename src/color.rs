@@ -3,6 +3,7 @@
 
 /// Color primaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Primaries {
     Bt601,
     Bt709,
@@ -12,6 +13,7 @@ pub enum Primaries {
 
 /// Transfer function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Transfer {
     Linear,
     Bt709,
@@ -22,6 +24,7 @@ pub enum Transfer {
 
 /// Signal range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Range {
     Limited,
     Full,
@@ -29,6 +32,7 @@ pub enum Range {
 
 /// YCbCr matrix. Unused for RGB input (`Identity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Matrix {
     Bt601,
     Bt709,
@@ -38,6 +42,7 @@ pub enum Matrix {
 
 /// Color metadata of a texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ColorMeta {
     pub primaries: Primaries,
     pub transfer: Transfer,
@@ -111,6 +116,33 @@ impl ColorMeta {
         }
     }
 
+    /// Copy with different primaries. Start from a preset and adjust
+    /// with the `with_*` methods; struct literals are not part of the
+    /// API, so fields can be added without breaking construction.
+    #[must_use]
+    pub const fn with_primaries(mut self, primaries: Primaries) -> Self {
+        self.primaries = primaries;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_transfer(mut self, transfer: Transfer) -> Self {
+        self.transfer = transfer;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_range(mut self, range: Range) -> Self {
+        self.range = range;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_matrix(mut self, matrix: Matrix) -> Self {
+        self.matrix = matrix;
+        self
+    }
+
     /// Linear working space (BT.709 primaries, linear, full range).
     #[must_use]
     pub const fn linear709() -> Self {
@@ -125,6 +157,7 @@ impl ColorMeta {
 
 /// Working space. All compositing happens here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum WorkingSpace {
     #[default]
     Linear709,
@@ -148,6 +181,7 @@ impl WorkingSpace {
 
 /// Output target: final tone mapping / conversion destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Output {
     #[default]
     SdrSrgb,
@@ -174,6 +208,7 @@ impl Output {
 /// Tone mapping operator applied before SDR/HDR encoding.
 /// Ignored for [`Output::Linear`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum ToneMap {
     /// Chosen from the output: ACES for SDR, none for HDR/Linear.
     /// HDR outputs carry scene values, so a filmic curve is not

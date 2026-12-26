@@ -9,6 +9,7 @@ use crate::{Error, Result};
 /// One post effect, recorded with [`crate::Frame::effect`] and applied
 /// in recording order.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Effect {
     /// Dual-filter bloom: soft-knee threshold extract, tent downsample
     /// chain, tent upsample accumulation, additive composite.

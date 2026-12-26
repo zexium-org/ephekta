@@ -14,6 +14,7 @@ use crate::{Error, Result};
 
 /// SDF shape kind for an [`Instance`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Shape {
     #[default]
     RoundedRect,
@@ -40,6 +41,7 @@ impl Shape {
 /// `color` is linear working-space RGBA (straight alpha).
 /// `depth` is in `[0, 1]`, smaller is nearer (OIT weighting only).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Instance {
     pub center: [f32; 2],
     pub half_size: [f32; 2],
@@ -90,6 +92,41 @@ impl Instance {
         instance.uv_rect = uv_rect;
         instance.param = 0.5;
         instance
+    }
+
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: f32) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_depth(mut self, depth: f32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Shape parameter: corner radius (rect), ring width (ring), or
+    /// SDF threshold (glyph).
+    #[must_use]
+    pub const fn with_param(mut self, param: f32) -> Self {
+        self.param = param;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_uv_rect(mut self, uv_rect: [f32; 4]) -> Self {
+        self.uv_rect = uv_rect;
+        self
+    }
+
+    /// Outline color (linear RGBA) and width in pixels; alpha 0
+    /// disables the outline.
+    #[must_use]
+    pub const fn with_outline(mut self, color: [f32; 4], width: f32) -> Self {
+        self.outline_color = color;
+        self.outline_width = width;
+        self
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

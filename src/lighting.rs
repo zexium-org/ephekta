@@ -39,6 +39,7 @@ use crate::{Error, Result};
 
 /// One lit quad. Colors are linear working-space RGB.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct LitQuad {
     /// Center `[x, y, z]`; x/y in frame pixels, z depth (smaller nearer).
     pub center: [f32; 3],
@@ -76,6 +77,54 @@ impl LitQuad {
             ior: 1.5,
             opacity: 1.0,
         }
+    }
+
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: f32) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_normal(mut self, normal: [f32; 3]) -> Self {
+        self.normal = normal;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_emissive(mut self, emissive: [f32; 3]) -> Self {
+        self.emissive = emissive;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_roughness(mut self, roughness: f32) -> Self {
+        self.roughness = roughness;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_metalness(mut self, metalness: f32) -> Self {
+        self.metalness = metalness;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_transmission(mut self, transmission: f32) -> Self {
+        self.transmission = transmission;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_ior(mut self, ior: f32) -> Self {
+        self.ior = ior;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -129,6 +178,7 @@ impl LitQuad {
 /// Light source. `radius` is the emitter size in pixels; larger means
 /// softer shadows (more penumbra), sampled with `samples` taps.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Light {
     Directional {
         /// Direction the light travels.
@@ -203,6 +253,7 @@ impl Light {
 
 /// Shadow evaluation path. See module docs for why ray query is opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum ShadowMode {
     #[default]
     Analytic,
@@ -211,6 +262,7 @@ pub enum ShadowMode {
 
 /// Lighting pass options.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct LightingOptions {
     pub shadow_mode: ShadowMode,
     /// Shadow taps per light (1 = hard shadow). Clamped to 1..=64.
@@ -231,6 +283,16 @@ pub struct LightingOptions {
 
 impl Default for LightingOptions {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LightingOptions {
+    /// Analytic shadows (8 taps), SVGF denoise, GI at strength 1.
+    /// Adjust with the `with_*` methods; struct literals are not
+    /// part of the API.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             shadow_mode: ShadowMode::Analytic,
             shadow_samples: 8,
@@ -240,6 +302,48 @@ impl Default for LightingOptions {
             temporal_alpha: 0.2,
             gi_strength: 1.0,
         }
+    }
+
+    #[must_use]
+    pub const fn with_shadow_mode(mut self, shadow_mode: ShadowMode) -> Self {
+        self.shadow_mode = shadow_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_shadow_samples(mut self, shadow_samples: u32) -> Self {
+        self.shadow_samples = shadow_samples;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_ambient(mut self, ambient: [f32; 3]) -> Self {
+        self.ambient = ambient;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_environment(mut self, environment: [f32; 3]) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_denoise_iterations(mut self, denoise_iterations: u32) -> Self {
+        self.denoise_iterations = denoise_iterations;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_temporal_alpha(mut self, temporal_alpha: f32) -> Self {
+        self.temporal_alpha = temporal_alpha;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_gi_strength(mut self, gi_strength: f32) -> Self {
+        self.gi_strength = gi_strength;
+        self
     }
 }
 

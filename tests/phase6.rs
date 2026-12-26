@@ -12,16 +12,13 @@ mod common;
 use common::gpu;
 use ephekta::{
     Effect, Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, TaaOptions, ToneMap,
-    UpscaleOptions, WorkingSpace,
+    UpscaleOptions,
 };
 
 fn desc(size: [u32; 2]) -> FrameDesc {
-    FrameDesc {
-        size,
-        working: WorkingSpace::Linear709,
-        output: Output::Linear,
-        tone_map: ToneMap::None,
-    }
+    FrameDesc::new(size)
+        .with_output(Output::Linear)
+        .with_tone_map(ToneMap::None)
 }
 
 /// Constant `RGBA32Float` texture (depth in R, velocity in RG).
@@ -69,14 +66,12 @@ fn emissive_quad_gi_lights_floor() {
     let floor = LitQuad::new([32.0, 32.0, 40.0], [30.0, 30.0], [1.0; 3]);
     // No lights at all: only ambient + GI can light the floor.
     let render = |fx: &mut Ephekta, gi_strength: f32| {
-        let options = LightingOptions {
-            ambient: [0.0; 3],
-            environment: [0.0; 3],
-            denoise_iterations: 0,
-            temporal_alpha: 1.0,
-            gi_strength,
-            ..LightingOptions::default()
-        };
+        let options = LightingOptions::new()
+            .with_ambient([0.0; 3])
+            .with_environment([0.0; 3])
+            .with_denoise_iterations(0)
+            .with_temporal_alpha(1.0)
+            .with_gi_strength(gi_strength);
         let mut frame = fx.begin(desc([64, 64])).expect("begin");
         frame
             .lighting(&[floor, emitter], &[] as &[Light], options)
@@ -150,11 +145,7 @@ fn taa_history_and_upscale_size() {
     let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
     for _ in 0..2 {
         let mut frame = fx.begin(desc([64, 64])).expect("begin");
-        frame
-            .taa(TaaOptions {
-                current_weight: 0.15,
-            })
-            .expect("taa");
+        frame.taa(TaaOptions::new(0.15)).expect("taa");
         frame
             .upscale(UpscaleOptions::new([128, 96]))
             .expect("upscale");

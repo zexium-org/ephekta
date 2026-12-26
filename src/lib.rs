@@ -5,13 +5,30 @@
 //! presentation, and encoding belong to the caller (Zexium).
 //! Compositing happens in a linear working space (`Rgba16Float`).
 //!
-//! Phase 1: one-frame vertical slice; Phase 2: zero-copy import (see [`import`]) — NV12/YUV420P/P010 and RGBA input,
+//! Implemented (Phases 0-6): NV12/YUV420P/P010 and RGBA input with
 //! BT.601/709/2020 conversion, linear blending, ACES/AgX tone mapping,
-//! sRGB/PQ/HLG output. See [`crate::reference`] for the CPU mirror of the math.
-//! Phase 5: lighting / RT (see [`lighting`]).
-//! Phase 6: hybrid GI (emissive quads as area lights, in
-//! [`lighting`]), depth of field / motion blur ([`post::Effect`]),
-//! TAA + spatial upscale (see [`temporal`]).
+//! sRGB/PQ/HLG output; zero-copy import (see [`import`]);
+//! GPU-culled SDF geometry with weighted-blended OIT (see
+//! [`geometry`]); post effects including bloom, blur, grading, LUT,
+//! depth of field, and motion blur (see [`post::Effect`]); lighting
+//! with analytic or ray-query shadows, SVGF denoising, and hybrid
+//! GI (see [`lighting`]); TAA and spatial upscale (see
+//! [`temporal`]). Operations recorded on a [`Frame`] execute in
+//! recording order. See [`crate::reference`] for the CPU mirror of
+//! the math.
+//!
+//! # API stability
+//!
+//! Public enums and the option/description structs are
+//! `#[non_exhaustive]`: construct structs through their
+//! constructors and `with_*` methods (fields stay public for
+//! reading and adjustment), and match enums with a wildcard arm.
+//! New variants and fields are then non-breaking additions.
+//!
+//! [`ngpu`] is re-exported and deliberately tracks ngpu's latest
+//! main (no version pin), so ngpu API changes flow through this
+//! crate; the re-export exists so callers name the exact ngpu types
+//! ephekta was built against.
 
 mod color;
 pub mod geometry;
@@ -27,6 +44,8 @@ pub use geometry::{Instance, Shape};
 pub use graph::{Graph, Pass};
 pub use import::{ImportedFrame, ImportedTexture};
 pub use lighting::{Light, LightingOptions, LitQuad, ShadowMode};
+/// The ngpu this crate was built against, re-exported so callers
+/// name identical types. Tracks ngpu latest main; see crate docs.
 pub use ngpu;
 pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 pub use ngpu::api::{
@@ -50,6 +69,7 @@ pub const DEFAULT_POOL_BUDGET: u64 = 1 << 30;
 
 /// All failures are reported here; the crate does not panic.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Ngpu(NgpuError),
     /// Frame size contains zero.
@@ -106,6 +126,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Description of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameDesc {
     pub size: [u32; 2],
     pub working: WorkingSpace,
@@ -114,6 +135,9 @@ pub struct FrameDesc {
 }
 
 impl FrameDesc {
+    /// Defaults: [`WorkingSpace::Linear709`], [`Output::SdrSrgb`],
+    /// [`ToneMap::Auto`]. Adjust with the `with_*` methods; struct
+    /// literals are not part of the API.
     #[must_use]
     pub const fn new(size: [u32; 2]) -> Self {
         Self {
@@ -123,10 +147,35 @@ impl FrameDesc {
             tone_map: ToneMap::Auto,
         }
     }
+
+    #[must_use]
+    pub const fn with_size(mut self, size: [u32; 2]) -> Self {
+        self.size = size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_working(mut self, working: WorkingSpace) -> Self {
+        self.working = working;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_output(mut self, output: Output) -> Self {
+        self.output = output;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_tone_map(mut self, tone_map: ToneMap) -> Self {
+        self.tone_map = tone_map;
+        self
+    }
 }
 
 /// Blend mode, applied in linear working space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Blend {
     #[default]
     Normal,
@@ -162,6 +211,7 @@ impl Blend {
 /// the layer's natural size: at scale 1 it occupies exactly
 /// `size` frame pixels, it is not stretched to the frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct CropRect {
     /// Top-left corner in source pixels.
     pub origin: [f32; 2],
@@ -190,6 +240,7 @@ impl CropRect {
 /// `rotation` (radians) rotates about it. A negative `scale` component
 /// flips the layer about the anchor.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Transform {
     pub translate: [f32; 2],
     pub scale: [f32; 2],
@@ -263,6 +314,21 @@ impl Transform {
         self.translate = translate;
         self
     }
+
+    /// Scale relative to natural size; a negative component flips
+    /// the layer about the anchor.
+    #[must_use]
+    pub const fn with_scale(mut self, scale: [f32; 2]) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Rotation in radians about the anchor.
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: f32) -> Self {
+        self.rotation = rotation;
+        self
+    }
 }
 
 impl Default for Transform {
@@ -275,6 +341,7 @@ impl Default for Transform {
 /// Plane layout follows ngpu's video module (NV12: R8 + Rg8,
 /// YUV420P: R8 x3, P010: Rg8 + Rgba8 holding raw 16-bit codes).
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum LayerSource<'a> {
     Rgba(&'a Texture),
     Video(&'a PlanarVideoFrame),

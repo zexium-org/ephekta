@@ -16,6 +16,7 @@ use crate::{Error, Result};
 
 /// TAA resolve options, recorded with [`crate::Frame::taa`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct TaaOptions {
     /// Weight of the current frame, in (0, 1]. 1 disables history.
     /// 0.1..=0.25 is typical; smaller is smoother and ghostier.
@@ -24,13 +25,23 @@ pub struct TaaOptions {
 
 impl Default for TaaOptions {
     fn default() -> Self {
-        Self {
-            current_weight: 0.15,
-        }
+        Self::new(0.15)
     }
 }
 
 impl TaaOptions {
+    /// `current_weight` in (0, 1]; 1 disables history.
+    #[must_use]
+    pub const fn new(current_weight: f32) -> Self {
+        Self { current_weight }
+    }
+
+    #[must_use]
+    pub const fn with_current_weight(mut self, current_weight: f32) -> Self {
+        self.current_weight = current_weight;
+        self
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         if self.current_weight.is_finite()
             && self.current_weight > 0.0
@@ -47,6 +58,7 @@ impl TaaOptions {
 /// Applied after TAA, before output conversion; the output frame
 /// takes `target` size.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct UpscaleOptions {
     /// Output size in pixels. Each axis must be within 1x..=4x of the
     /// frame size (downscaling is a different operation).
@@ -63,6 +75,18 @@ impl UpscaleOptions {
             target,
             sharpness: 0.5,
         }
+    }
+
+    #[must_use]
+    pub const fn with_target(mut self, target: [u32; 2]) -> Self {
+        self.target = target;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sharpness(mut self, sharpness: f32) -> Self {
+        self.sharpness = sharpness;
+        self
     }
 
     pub(crate) fn validate(&self, frame_size: [u32; 2]) -> Result<()> {
