@@ -59,13 +59,13 @@ fn aux_texture(device: &Device, queue: &Queue, size: [u32; 2], value: [f32; 4]) 
 #[test]
 fn emissive_quad_gi_lights_floor() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let mut emitter = LitQuad::new([32.0, 32.0, 0.0], [12.0, 12.0], [0.0; 3]);
     emitter.emissive = [3.0, 1.0, 0.0];
     emitter.normal = [0.0, 0.0, 1.0]; // emits toward the floor (+z)
     let floor = LitQuad::new([32.0, 32.0, 40.0], [30.0, 30.0], [1.0; 3]);
     // No lights at all: only ambient + GI can light the floor.
-    let render = |fx: &mut Ephekta, gi_strength: f32| {
+    let render = |fx: &Ephekta, gi_strength: f32| {
         let options = LightingOptions::new()
             .with_ambient([0.0; 3])
             .with_environment([0.0; 3])
@@ -79,8 +79,8 @@ fn emissive_quad_gi_lights_floor() {
         let out = frame.finish().expect("finish");
         out.read_pixels(fx).expect("readback")
     };
-    let with_gi = render(&mut fx, 1.0);
-    let without = render(&mut fx, 0.0);
+    let with_gi = render(&fx, 1.0);
+    let without = render(&fx, 0.0);
     // Floor pixel just outside the emitter quad.
     let i = 32 * 64 + 52;
     assert!(
@@ -95,7 +95,7 @@ fn emissive_quad_gi_lights_floor() {
 #[test]
 fn dof_and_motion_blur_encode() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let depth = aux_texture(&device, &queue, [64, 64], [10.0, 0.0, 0.0, 1.0]);
     let velocity = aux_texture(&device, &queue, [64, 64], [8.0, 0.0, 0.0, 1.0]);
     for effect in [
@@ -142,7 +142,7 @@ fn dof_and_motion_blur_encode() {
 #[test]
 fn taa_history_and_upscale_size() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     for _ in 0..2 {
         let mut frame = fx.begin(desc([64, 64])).expect("begin");
         frame.taa(TaaOptions::new(0.15)).expect("taa");

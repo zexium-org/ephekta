@@ -17,7 +17,7 @@ fn desc() -> FrameDesc {
         .with_tone_map(ToneMap::None)
 }
 
-fn grade_frame(fx: &mut Ephekta, saturation: f32) -> ephekta::OutputFrame {
+fn grade_frame(fx: &Ephekta, saturation: f32) -> ephekta::OutputFrame {
     let mut frame = fx.begin(desc()).expect("begin");
     frame
         .effect(Effect::Grade {
@@ -33,10 +33,10 @@ fn grade_frame(fx: &mut Ephekta, saturation: f32) -> ephekta::OutputFrame {
 #[test]
 fn scratch_buffers_are_reused_across_frames() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     assert_eq!(fx.scratch_pool_stats(), (0, 0));
 
-    let first = grade_frame(&mut fx, 1.0);
+    let first = grade_frame(&fx, 1.0);
     first
         .wait_timeout(&fx, Duration::from_secs(30))
         .expect("wait first");
@@ -47,7 +47,7 @@ fn scratch_buffers_are_reused_across_frames() {
     );
 
     // Second identical frame must reuse, not grow the pool.
-    let second = grade_frame(&mut fx, 1.0);
+    let second = grade_frame(&fx, 1.0);
     second
         .wait_timeout(&fx, Duration::from_secs(30))
         .expect("wait second");
@@ -57,13 +57,13 @@ fn scratch_buffers_are_reused_across_frames() {
 #[test]
 fn in_flight_frames_do_not_share_scratch() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // Two frames submitted without waiting between them. If the second
     // frame reused the first frame's params buffer and overwrote it
     // before the GPU read it, results could cross-contaminate; the
     // pool only hands out entries whose fence has completed.
-    let first = grade_frame(&mut fx, 1.0);
-    let second = grade_frame(&mut fx, 1.0);
+    let first = grade_frame(&fx, 1.0);
+    let second = grade_frame(&fx, 1.0);
     for out in [first, second] {
         out.wait_timeout(&fx, Duration::from_secs(30))
             .expect("wait");

@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (device, queue) = adapter
         .request_runtime(&RuntimeDescriptor::default())
         .map(ephekta::ngpu::api::Device::new)??;
-    let mut fx = Ephekta::new(&device, &queue)?;
+    let fx = Ephekta::new(&device, &queue)?;
 
     // One uploaded source texture, composited `layers` times.
     let texture = device.create_texture(&TextureDesc {
@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let desc = FrameDesc::new(size);
     let run_frame =
-        |fx: &mut Ephekta| -> Result<(Duration, ephekta::OutputFrame), Box<dyn std::error::Error>> {
+        |fx: &Ephekta| -> Result<(Duration, ephekta::OutputFrame), Box<dyn std::error::Error>> {
             let mut frame = fx.begin(desc)?;
             for _ in 0..layers {
                 frame.layer(
@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Warmup: pipeline creation, pool growth, scratch allocation.
     for _ in 0..5 {
-        let (_, out) = run_frame(&mut fx)?;
+        let (_, out) = run_frame(&fx)?;
         out.wait_timeout(&fx, Duration::from_secs(60))?;
     }
     let gpu_before = queue.gpu_timing();
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut in_flight = Vec::new();
     let wall_start = Instant::now();
     for _ in 0..frames {
-        let (cpu, out) = run_frame(&mut fx)?;
+        let (cpu, out) = run_frame(&fx)?;
         cpu_total += cpu;
         in_flight.push(out);
         if in_flight.len() >= 3 {
