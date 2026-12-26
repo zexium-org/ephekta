@@ -23,7 +23,11 @@
 //! `#[non_exhaustive]`: construct structs through their
 //! constructors and `with_*` methods (fields stay public for
 //! reading and adjustment), and match enums with a wildcard arm.
-//! New variants and fields are then non-breaking additions.
+//! New variants and fields are then non-breaking additions. The
+//! frame's internal pass list is not public API: barriers come
+//! from ngpu `declare_uses`, so there is no graph for a caller to
+//! inspect or influence; recorded operations simply execute in
+//! recording order.
 //!
 //! Compute pipelines are created lazily on first use, not in
 //! [`Ephekta::new`]: a compositing-only caller never compiles the
@@ -53,7 +57,7 @@ pub mod temporal;
 
 pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
 pub use geometry::{Instance, Shape};
-pub use graph::{Graph, Pass};
+use graph::{Graph, Pass};
 pub use import::{ImportedFrame, ImportedTexture};
 pub use lighting::{Light, LightingOptions, LitQuad, ShadowMode};
 /// The ngpu this crate was built against, re-exported so callers
@@ -854,6 +858,21 @@ enum FrameOp {
     Lighting(lighting::LightingScene),
     Taa(TaaOptions),
     Upscale(UpscaleOptions),
+}
+
+impl FrameOp {
+    /// The internal pass this operation records as; used to verify
+    /// the recorded pass order against the operations at finish.
+    const fn pass(&self) -> Pass {
+        match self {
+            Self::Layer(_) => Pass::Composite,
+            Self::Instances(_) => Pass::Geometry,
+            Self::Effect(_) => Pass::Post,
+            Self::Lighting(_) => Pass::Lighting,
+            Self::Taa(_) => Pass::Temporal,
+            Self::Upscale(_) => Pass::Upscale,
+        }
+    }
 }
 
 /// Frame being recorded. Operations are stored and encoded at
@@ -2310,6 +2329,12 @@ impl Frame<'_> {
             pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
+
+        debug_assert!(
+            self.graph
+                .verify_recording_order(self.ops.iter().map(FrameOp::pass)),
+            "recorded pass order does not match recorded operations"
+        );
 
         // Execute in recording order. Params buffers stay alive
         // until after submit.
