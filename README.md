@@ -10,8 +10,14 @@ submits without waiting and returns a pooled output texture with its
 metadata and completion fence (`Frame::finish_and_wait` is the
 synchronous form); `Frame::finish_to` writes the finished frame into
 a caller-owned texture (`Rgba16Float` / `Rgba32Float` / `Rgba8Unorm` /
-`Bgra8Unorm`) for presentation or encoding and returns the metadata
-and fence (`Frame::finish_to_and_wait` waits). Recorded operations
+`Bgra8Unorm`) for presentation and returns the metadata
+and fence (`Frame::finish_to_and_wait` waits). For encoding,
+`Frame::finish_planar` writes NV12/YUV420P/P010 planes (RGB-to-YCbCr
+with matrix/range/transfer from `PlanarOutputDesc`, chroma
+downsampled at the sited position, 10-bit for P010) into newly
+allocated plane textures, and `Frame::finish_to_planar` writes into
+caller-owned plane textures; both return metadata and fence, and
+the finished size must be even. Recorded operations
 (layers, instances, lighting, effects, TAA, upscale) execute in
 recording order, so effects can be applied per layer by recording
 them between layers; operations after an upscale run at the target

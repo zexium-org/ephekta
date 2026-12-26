@@ -7,7 +7,8 @@
 //!
 //! Implemented (Phases 0-6): NV12/YUV420P/P010 and RGBA input with
 //! BT.601/709/2020 conversion, linear blending, ACES/AgX tone mapping,
-//! sRGB/PQ/HLG output; zero-copy import (see [`import`]);
+//! sRGB/PQ/HLG output and NV12/YUV420P/P010 planar encoder output
+//! ([`Frame::finish_planar`]); zero-copy import (see [`import`]);
 //! GPU-culled SDF geometry with weighted-blended OIT (see
 //! [`geometry`]); post effects including bloom, blur, grading, LUT,
 //! depth of field, and motion blur (see [`post::Effect`]); lighting
@@ -206,6 +207,144 @@ impl FrameDesc {
     pub const fn with_hdr(mut self, hdr: HdrMetadata) -> Self {
         self.hdr = Some(hdr);
         self
+    }
+}
+
+/// Planar encoder output: pixel format plus the color metadata of
+/// the signal written into the planes. Used by
+/// [`Frame::finish_planar`] / [`Frame::finish_to_planar`].
+///
+/// The finished frame size must be even in both axes (4:2:0 chroma
+/// is half resolution). Chroma is downsampled by bilinear sampling
+/// the full-resolution chroma at each texel's sited center
+/// (`meta.chroma_siting`), the same kernel the composite pass uses
+/// to upsample, so a planar round trip is consistent. Alpha is not
+/// carried: planar formats have no alpha channel.
+///
+/// Tone mapping follows [`FrameDesc::tone_map`]: [`ToneMap::Auto`]
+/// resolves to ACES for SDR transfers (BT.709 / sRGB) and none for
+/// PQ / HLG. [`FrameDesc::output`] does not apply to planar output;
+/// the transfer comes from `meta`. PQ keeps the working-space
+/// convention 1.0 = 1000 nits, HLG scene white 1.0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct PlanarOutputDesc {
+    pub format: VideoFormat,
+    pub meta: ColorMeta,
+}
+
+impl PlanarOutputDesc {
+    #[must_use]
+    pub const fn new(format: VideoFormat, meta: ColorMeta) -> Self {
+        Self { format, meta }
+    }
+
+    /// NV12, BT.709 limited (the common SDR encoder input).
+    #[must_use]
+    pub const fn nv12_bt709_limited() -> Self {
+        Self::new(VideoFormat::Nv12, ColorMeta::bt709_limited())
+    }
+
+    /// YUV420P, BT.709 limited.
+    #[must_use]
+    pub const fn yuv420p_bt709_limited() -> Self {
+        Self::new(VideoFormat::Yuv420p, ColorMeta::bt709_limited())
+    }
+
+    /// P010, BT.2020 PQ limited (HDR10-style encoder input).
+    #[must_use]
+    pub const fn p010_bt2020_pq_limited() -> Self {
+        Self::new(VideoFormat::P010, ColorMeta::bt2020_pq_limited())
+    }
+
+    #[must_use]
+    pub const fn with_format(mut self, format: VideoFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_meta(mut self, meta: ColorMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    /// Code bits per sample: 10 for P010, 8 otherwise.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        match self.format {
+            VideoFormat::P010 => 10,
+            VideoFormat::Nv12 | VideoFormat::Yuv420p => 8,
+        }
+    }
+
+    const fn validate(self) -> Result<()> {
+        if matches!(self.meta.matrix, Matrix::Identity) {
+            return Err(Error::InvalidOutputTarget(
+                "planar output needs a YCbCr matrix, not Identity",
+            ));
+        }
+        if matches!(self.meta.transfer, Transfer::Linear) {
+            return Err(Error::InvalidOutputTarget(
+                "planar output needs a nonlinear transfer, not Linear",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Expected plane layout for planar output: `(size, formats, mode)`
+/// per plane. `formats` lists acceptable texture formats (P010
+/// planes may be packed bytes or true 16-bit views); the shader mode
+/// follows the format actually supplied.
+fn planar_plane_layout(
+    format: VideoFormat,
+    size: [u32; 2],
+) -> Vec<([u32; 2], &'static [TextureFormat])> {
+    let half = [size[0] / 2, size[1] / 2];
+    match format {
+        VideoFormat::Nv12 => vec![
+            (size, &[TextureFormat::R8Unorm][..]),
+            (half, &[TextureFormat::Rg8Unorm][..]),
+        ],
+        VideoFormat::Yuv420p => vec![
+            (size, &[TextureFormat::R8Unorm][..]),
+            (half, &[TextureFormat::R8Unorm][..]),
+            (half, &[TextureFormat::R8Unorm][..]),
+        ],
+        VideoFormat::P010 => vec![
+            (
+                size,
+                &[TextureFormat::Rg8Unorm, TextureFormat::R16Unorm][..],
+            ),
+            (
+                half,
+                &[TextureFormat::Rgba8Unorm, TextureFormat::Rg16Unorm][..],
+            ),
+        ],
+    }
+}
+
+/// Shader mode for one plane, from format + plane index + the
+/// texture format actually supplied (see `shader/planar.slang`).
+const fn planar_plane_mode(
+    format: VideoFormat,
+    index: usize,
+    texture_format: TextureFormat,
+) -> u32 {
+    match (format, index) {
+        (VideoFormat::Nv12 | VideoFormat::Yuv420p, 0) => 0,
+        (VideoFormat::Nv12, _) => 1,
+        (VideoFormat::Yuv420p, 1) => 2,
+        (VideoFormat::Yuv420p, _) => 3,
+        (VideoFormat::P010, 0) => match texture_format {
+            TextureFormat::R16Unorm => 6,
+            _ => 4,
+        },
+        (VideoFormat::P010, _) => match texture_format {
+            TextureFormat::Rg16Unorm => 7,
+            _ => 5,
+        },
     }
 }
 
@@ -443,11 +582,12 @@ enum PipelineKind {
     LightAtrous,
     LightShadeRt,
     Temporal,
+    Planar,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    const COUNT: usize = 17;
+    const COUNT: usize = 18;
 
     fn create(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -528,6 +668,11 @@ impl PipelineKind {
                 "ephekta-temporal",
                 include_str!("shader/temporal.slang"),
             ),
+            Self::Planar => pipeline(
+                device,
+                "ephekta-planar",
+                include_str!("shader/planar.slang"),
+            ),
         }
     }
 }
@@ -570,6 +715,7 @@ struct PipelineCacheInner {
     light_atrous: Option<ComputePipeline>,
     light_shade_rt: Option<ComputePipeline>,
     temporal: Option<ComputePipeline>,
+    planar: Option<ComputePipeline>,
     created: usize,
 }
 
@@ -595,6 +741,7 @@ impl PipelineCache {
                 light_atrous: None,
                 light_shade_rt: None,
                 temporal: None,
+                planar: None,
                 created: 0,
             })),
         }
@@ -649,6 +796,7 @@ impl PipelineCache {
             light_atrous,
             light_shade_rt,
             temporal,
+            planar,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -669,6 +817,7 @@ impl PipelineCache {
             PipelineKind::LightAtrous => light_atrous,
             PipelineKind::LightShadeRt => light_shade_rt,
             PipelineKind::Temporal => temporal,
+            PipelineKind::Planar => planar,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());
@@ -1896,6 +2045,72 @@ impl Frame<'_> {
         Ok(())
     }
 
+    /// Planar encode passes: one dispatch per plane into `planes`.
+    fn encode_planar(
+        &mut self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: &PooledTexture,
+        working_read_id: ngpu::api::BindlessId,
+        desc: PlanarOutputDesc,
+        planes: &[Texture],
+        size: [u32; 2],
+    ) -> Result<()> {
+        self.graph.push(Pass::Output);
+        let tonemap = match self.desc.tone_map {
+            ToneMap::Aces => 0,
+            ToneMap::AgX => 1,
+            ToneMap::None => 2,
+            ToneMap::Auto => match desc.meta.transfer {
+                Transfer::Bt709 | Transfer::Srgb => 0,
+                _ => 2,
+            },
+        };
+        for (index, plane) in planes.iter().enumerate() {
+            let words = [
+                plane.width(),
+                plane.height(),
+                size[0],
+                size[1],
+                planar_plane_mode(desc.format, index, plane.format()),
+                matrix_code(desc.meta.matrix),
+                match desc.meta.range {
+                    Range::Limited => 0,
+                    Range::Full => 1,
+                },
+                transfer_code(desc.meta.transfer),
+                primaries_code(desc.meta.primaries),
+                match self.desc.working {
+                    WorkingSpace::Linear709 => 0,
+                    WorkingSpace::Linear2020 => 1,
+                },
+                tonemap,
+                chroma_siting_code(desc.meta.chroma_siting),
+                desc.bits(),
+            ];
+            let params =
+                self.storage_buffer("ephekta-planar-params", (words.len() * 4) as u64, 4)?;
+            let mut raw = Vec::with_capacity(words.len() * 4);
+            for word in words {
+                raw.extend_from_slice(&word.to_le_bytes());
+            }
+            self.fx.queue.write_buffer(&params, 0, &raw)?;
+            let plane_id = plane
+                .bindless_id(ResourceAccess::Write, 0)
+                .ok_or(Error::MissingBindlessId("planar plane"))?;
+            let params_id = Self::buffer_id(&params, ResourceAccess::Read, "planar params")?;
+            let mut pass = encoder.begin_compute_pass(Some("ephekta-planar"));
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Planar)?);
+            pass.set_bindings(&[plane_id, working_read_id, params_id], &[]);
+            pass.declare_uses(&[
+                ResourceUse::texture(plane, Access::WRITE),
+                ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::buffer(&params, Access::READ),
+            ]);
+            pass.dispatch_workgroups(plane.width().div_ceil(16), plane.height().div_ceil(16), 1);
+        }
+        Ok(())
+    }
+
     /// Scratch buffer of at least `bytes`, reused from the pool when a
     /// completed entry fits (best fit, same element stride); otherwise
     /// newly created. Either way it is held by this frame until submit
@@ -2182,8 +2397,8 @@ impl Frame<'_> {
     /// `Rgba16Float`, `Rgba32Float`, `Rgba8Unorm`, or `Bgra8Unorm`.
     /// sRGB formats are rejected: the output pass already encodes, so
     /// an sRGB view would encode twice. 8-bit targets clamp values to
-    /// `0.0..=1.0`. Planar encoder formats (NV12 and friends) are not
-    /// supported yet; they need a YUV encode pass.
+    /// `0.0..=1.0`. For planar encoder formats (NV12/YUV420P/P010) use
+    /// [`Frame::finish_to_planar`] or [`Frame::finish_planar`].
     ///
     /// # Errors
     ///
@@ -2213,6 +2428,155 @@ impl Frame<'_> {
         let out = self.finish_to(target)?;
         queue.wait_timeout(out.fence, timeout)?;
         Ok(out)
+    }
+
+    /// Finish the frame into newly allocated planar encoder planes
+    /// (NV12/YUV420P/P010 per `desc`), submit, and return the planes
+    /// with metadata and completion fence. Like [`Frame::finish`]
+    /// this does **not** wait for the GPU; wait on
+    /// [`PlanarOutputFrame::fence`] before handing the planes to
+    /// another queue, device, or external consumer (encoder). Use
+    /// [`Frame::finish_to_planar`] to write into caller-owned plane
+    /// textures instead.
+    ///
+    /// The finished size must be even in both axes. Plane textures
+    /// follow ngpu's video layout (NV12: `R8Unorm` + `Rg8Unorm`,
+    /// YUV420P: `R8Unorm` x3, P010: `Rg8Unorm` + `Rgba8Unorm`
+    /// holding raw 16-bit codes), are storage-writable and sampled,
+    /// and can be read back with [`PlanarOutputFrame::read_planes`]
+    /// or composited again as a layer through an uploaded
+    /// [`PlanarVideoFrame`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidOutputTarget`] for an odd finished size or an
+    /// unsuitable `desc` (checked before any GPU work is encoded),
+    /// otherwise as [`Frame::finish`].
+    pub fn finish_planar(self, desc: PlanarOutputDesc) -> Result<PlanarOutputFrame> {
+        desc.validate()?;
+        validate_planar_size(self.final_size())?;
+        let planes = planar_plane_layout(desc.format, self.final_size())
+            .into_iter()
+            .map(|(size, formats)| {
+                // Packed-byte layout (first listed) for P010.
+                let format = formats.first().copied().unwrap_or(TextureFormat::R8Unorm);
+                Ok(self.fx.device.create_texture(&TextureDesc {
+                    label: Some("ephekta-planar-plane"),
+                    width: size[0],
+                    height: size[1],
+                    format,
+                    kind: TextureKind::DirectInterpolated,
+                    flags: TextureFlags::COPY_SRC,
+                    mip_levels: 1,
+                })?)
+            })
+            .collect::<Result<Vec<Texture>>>()?;
+        let finished = self.finish_planar_impl(desc, &planes)?;
+        Ok(PlanarOutputFrame {
+            planes,
+            format: desc.format,
+            size: finished.size,
+            meta: finished.meta,
+            fence: finished.fence,
+        })
+    }
+
+    /// [`Frame::finish_planar`], then wait at most `timeout` for the
+    /// GPU to complete it. The planes are ready for any consumer on
+    /// return.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::finish_planar`], plus timeout or device loss
+    /// while waiting. On timeout the submission is not cancelled,
+    /// but the result is not returned.
+    pub fn finish_planar_and_wait(
+        self,
+        desc: PlanarOutputDesc,
+        timeout: Duration,
+    ) -> Result<PlanarOutputFrame> {
+        let queue = self.fx.queue.clone();
+        let out = self.finish_planar(desc)?;
+        queue.wait_timeout(out.fence, timeout)?;
+        Ok(out)
+    }
+
+    /// Finish the frame into caller-owned planar `planes` (for
+    /// example encoder input textures), submit, and return the
+    /// output color metadata with the completion fence. Like
+    /// [`Frame::finish_to`] this does **not** wait for the GPU.
+    ///
+    /// `planes` must match `desc.format`'s layout at the finished
+    /// size (which must be even in both axes): NV12 is `R8Unorm`
+    /// (full) + `Rg8Unorm` (half), YUV420P is `R8Unorm` x3, P010 is
+    /// either packed bytes (`Rg8Unorm` + `Rgba8Unorm`, raw 16-bit
+    /// codes) or true 16-bit views (`R16Unorm` + `Rg16Unorm`, as an
+    /// imported P010 image exposes). Every plane must have a single
+    /// mip level and be `Direct` or `DirectInterpolated`
+    /// (storage-writable); sampled-only planes such as
+    /// [`PlanarVideoFrame`]'s cannot receive output.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidOutputTarget`] for an unsuitable `desc`,
+    /// size, or plane set (checked before any GPU work is encoded),
+    /// otherwise as [`Frame::finish`].
+    pub fn finish_to_planar(
+        self,
+        desc: PlanarOutputDesc,
+        planes: &[Texture],
+    ) -> Result<TargetFrame> {
+        desc.validate()?;
+        validate_planar_planes(desc.format, planes, self.final_size())?;
+        let finished = self.finish_planar_impl(desc, planes)?;
+        Ok(TargetFrame {
+            meta: finished.meta,
+            fence: finished.fence,
+        })
+    }
+
+    /// [`Frame::finish_to_planar`], then wait at most `timeout` for
+    /// the GPU to complete it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::finish_to_planar`], plus timeout or device loss
+    /// while waiting. On timeout the submission is not cancelled,
+    /// but the result is not returned.
+    pub fn finish_to_planar_and_wait(
+        self,
+        desc: PlanarOutputDesc,
+        planes: &[Texture],
+        timeout: Duration,
+    ) -> Result<TargetFrame> {
+        let queue = self.fx.queue.clone();
+        let out = self.finish_to_planar(desc, planes)?;
+        queue.wait_timeout(out.fence, timeout)?;
+        Ok(out)
+    }
+
+    fn finish_planar_impl(
+        mut self,
+        desc: PlanarOutputDesc,
+        planes: &[Texture],
+    ) -> Result<Finished> {
+        let (mut encoder, working, working_read_id, final_size, _retained) = self.encode_ops()?;
+        self.encode_planar(
+            &mut encoder,
+            &working,
+            working_read_id,
+            desc,
+            planes,
+            final_size,
+        )?;
+        let fence = self.fx.queue.submit([encoder.finish()?])?;
+        self.release_scratch(fence);
+        Ok(Finished {
+            texture: None,
+            size: final_size,
+            meta: desc.meta.with_hdr(self.desc.hdr),
+            fence,
+        })
     }
 
     /// Encode one layer composite into `working` (current size).
@@ -2348,7 +2712,20 @@ impl Frame<'_> {
         Ok(working)
     }
 
-    fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {
+    /// Clear + execute recorded operations in recording order into
+    /// the working texture. Returns the encoder (not yet submitted),
+    /// the working texture, its read id, the final size, and params
+    /// buffers that must stay alive until after submit.
+    #[expect(clippy::type_complexity)]
+    fn encode_ops(
+        &mut self,
+    ) -> Result<(
+        ngpu::api::CommandEncoder,
+        PooledTexture,
+        ngpu::api::BindlessId,
+        [u32; 2],
+        Vec<Buffer>,
+    )> {
         let [w, h] = self.desc.size;
         let mut working = self.acquire("ephekta-working", self.desc.size)?;
         let working_id = working
@@ -2417,6 +2794,11 @@ impl Frame<'_> {
             .texture()
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
+        Ok((encoder, working, working_read_id, final_size, retained))
+    }
+
+    fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {
+        let (mut encoder, working, working_read_id, final_size, _retained) = self.encode_ops()?;
 
         let meta = self
             .desc
@@ -2532,6 +2914,60 @@ fn validate_output_target(target: &Texture, size: [u32; 2]) -> Result<()> {
     Ok(())
 }
 
+/// 4:2:0 chroma is half resolution, so planar output needs an even
+/// finished size.
+const fn validate_planar_size(size: [u32; 2]) -> Result<()> {
+    if !size[0].is_multiple_of(2) || !size[1].is_multiple_of(2) {
+        return Err(Error::InvalidOutputTarget(
+            "planar output needs an even finished size",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject planar plane sets the encode pass cannot write correctly.
+/// Checked before encoding, like [`validate_output_target`].
+fn validate_planar_planes(format: VideoFormat, planes: &[Texture], size: [u32; 2]) -> Result<()> {
+    validate_planar_size(size)?;
+    let layout = planar_plane_layout(format, size);
+    if planes.len() != layout.len() {
+        return Err(Error::InvalidOutputTarget(
+            "plane count does not match the planar format",
+        ));
+    }
+    for (plane, (plane_size, formats)) in planes.iter().zip(&layout) {
+        if [plane.width(), plane.height()] != *plane_size {
+            return Err(Error::InvalidOutputTarget(
+                "plane size does not match the planar layout",
+            ));
+        }
+        if plane.mip_levels() != 1 {
+            return Err(Error::InvalidOutputTarget(
+                "planes must have a single mip level",
+            ));
+        }
+        if !formats.contains(&plane.format()) {
+            return Err(Error::InvalidOutputTarget(
+                "plane format does not match the planar layout",
+            ));
+        }
+        match plane.kind() {
+            TextureKind::Direct | TextureKind::DirectInterpolated => {}
+            TextureKind::Interpolated => {
+                return Err(Error::InvalidOutputTarget(
+                    "planes must be Direct or DirectInterpolated (storage-writable)",
+                ));
+            }
+        }
+        if plane.bindless_id(ResourceAccess::Write, 0).is_none() {
+            return Err(Error::InvalidOutputTarget(
+                "plane has no storage-write bindless id",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Frame finished into a caller-owned target texture.
 ///
 /// Returned by [`Frame::finish_to`]. The texture stays with the
@@ -2590,6 +3026,163 @@ impl TargetFrame {
     pub fn wait(&self, fx: &Ephekta) -> Result<()> {
         Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
     }
+}
+
+/// Frame finished into planar encoder planes.
+///
+/// Returned by [`Frame::finish_planar`]. The plane textures are
+/// owned by this value (not pooled). GPU work may still be in
+/// flight: see [`PlanarOutputFrame::fence`].
+pub struct PlanarOutputFrame {
+    planes: Vec<Texture>,
+    format: VideoFormat,
+    size: [u32; 2],
+    meta: ColorMeta,
+    fence: SubmissionIndex,
+}
+
+impl PlanarOutputFrame {
+    /// Plane textures in ngpu video layout order (NV12: Y, UV;
+    /// YUV420P: Y, U, V; P010: Y, UV packed bytes).
+    #[must_use]
+    pub fn planes(&self) -> &[Texture] {
+        &self.planes
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> VideoFormat {
+        self.format
+    }
+
+    /// Finished frame size (the luma plane size).
+    #[must_use]
+    pub const fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Color metadata of the signal in the planes.
+    #[must_use]
+    pub const fn meta(&self) -> ColorMeta {
+        self.meta
+    }
+
+    /// Static HDR metadata attached via [`FrameDesc::with_hdr`],
+    /// when set. Same value as `meta().hdr`.
+    #[must_use]
+    pub const fn hdr(&self) -> Option<HdrMetadata> {
+        self.meta.hdr
+    }
+
+    /// Completion fence for the submission that wrote the planes.
+    /// Later submissions on the same queue are ordered after it; wait
+    /// on it before use from another queue, device, or external
+    /// consumer (encoder).
+    #[must_use]
+    pub const fn fence(&self) -> SubmissionIndex {
+        self.fence
+    }
+
+    /// Whether this frame's GPU work has completed. Never blocks.
+    #[must_use]
+    pub fn is_complete(&self, fx: &Ephekta) -> bool {
+        fx.is_complete(self.fence)
+    }
+
+    /// Wait at most `timeout` for this frame to complete. Expiry does
+    /// not cancel the submission; waiting again is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Timeout or device loss while waiting.
+    pub fn wait_timeout(&self, fx: &Ephekta, timeout: Duration) -> Result<()> {
+        fx.wait_fence(self.fence, timeout)
+    }
+
+    /// Wait until this frame completes.
+    ///
+    /// # Errors
+    ///
+    /// Device loss while waiting.
+    pub fn wait(&self, fx: &Ephekta) -> Result<()> {
+        Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
+    }
+
+    /// Read the planes back as tightly packed bytes, one `Vec` per
+    /// plane in [`Self::planes`] order (verification / CPU encoder
+    /// input). The readback is submitted on the same queue after
+    /// this frame and waited on, so no prior
+    /// [`PlanarOutputFrame::wait`] is needed.
+    ///
+    /// # Errors
+    ///
+    /// Missing bindless id, submit, or readback failure; on first
+    /// readback, readback shader compilation failure (pipelines
+    /// are lazy; see [`PipelineCache`]).
+    pub fn read_planes(&self, fx: &Ephekta) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(self.planes.len());
+        for plane in &self.planes {
+            out.push(read_plane_bytes(fx, plane)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Read one plane texture back as tightly packed bytes through the
+/// float readback pass, converting unorm channels back to bytes.
+fn read_plane_bytes(fx: &Ephekta, plane: &Texture) -> Result<Vec<u8>> {
+    let [w, h] = [plane.width(), plane.height()];
+    let channels = match plane.format() {
+        TextureFormat::R8Unorm => 1usize,
+        TextureFormat::Rg8Unorm => 2,
+        TextureFormat::Rgba8Unorm => 4,
+        _ => {
+            return Err(Error::InvalidOutputTarget(
+                "plane format cannot be read back as bytes",
+            ));
+        }
+    };
+    let bytes = u64::from(w) * u64::from(h) * 16;
+    let staging = fx.device.create_buffer(&BufferDesc {
+        label: Some("ephekta-planar-readback"),
+        size: bytes.max(16),
+        kind: BufferKind::Scattered,
+        element_stride: Some(16),
+        flags: BufferFlags::COPY_SRC,
+    })?;
+    let source_id = plane
+        .bindless_id(ResourceAccess::Read, 0)
+        .ok_or(Error::MissingBindlessId("planar plane"))?;
+    let output_id = staging
+        .bindless_id(ResourceAccess::Write)
+        .ok_or(Error::MissingBindlessId("staging"))?;
+    let mut encoder = fx
+        .device
+        .create_command_encoder(Some("ephekta-planar-readback"));
+    {
+        let mut pass = encoder.begin_compute_pass(Some("ephekta-planar-readback"));
+        pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
+        pass.set_bindings(&[source_id, output_id], &[w, h]);
+        pass.declare_uses(&[
+            ResourceUse::texture(plane, Access::READ | Access::SAMPLED),
+            ResourceUse::buffer(&staging, Access::WRITE),
+        ]);
+        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+    }
+    let index = fx.queue.submit([encoder.finish()?])?;
+    fx.queue.wait_timeout(index, Duration::from_secs(30))?;
+    let mut raw = vec![0u8; usize::try_from(bytes).unwrap_or(usize::MAX)];
+    fx.queue.read_buffer(&staging, 0, &mut raw)?;
+    let (pixels, _) = raw.as_chunks::<16>();
+    let mut packed = Vec::with_capacity(pixels.len() * channels);
+    for chunk in pixels {
+        let (words, _) = chunk.as_chunks::<4>();
+        for word in words.iter().take(channels) {
+            let value = f32::from_le_bytes(*word);
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            packed.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+    Ok(packed)
 }
 
 /// Finished frame. The texture is pooled; dropping returns it.
@@ -2834,6 +3427,47 @@ mod tests {
         assert_eq!(ToneMap::None.resolve(Output::SdrSrgb), ToneMap::None);
         assert_eq!(FrameDesc::new([1, 1]).tone_map, ToneMap::Auto);
         assert_eq!(ToneMap::default(), ToneMap::Auto);
+    }
+
+    #[test]
+    fn planar_desc_presets_and_validation() {
+        assert_eq!(PlanarOutputDesc::nv12_bt709_limited().bits(), 8);
+        assert_eq!(PlanarOutputDesc::yuv420p_bt709_limited().bits(), 8);
+        assert_eq!(PlanarOutputDesc::p010_bt2020_pq_limited().bits(), 10);
+        assert_eq!(
+            PlanarOutputDesc::p010_bt2020_pq_limited().meta,
+            ColorMeta::bt2020_pq_limited()
+        );
+        assert!(PlanarOutputDesc::nv12_bt709_limited().validate().is_ok());
+        assert!(
+            PlanarOutputDesc::new(VideoFormat::Nv12, ColorMeta::srgb_full())
+                .validate()
+                .is_err()
+        );
+        assert!(
+            PlanarOutputDesc::new(
+                VideoFormat::Nv12,
+                ColorMeta::bt709_limited().with_transfer(Transfer::Linear),
+            )
+            .validate()
+            .is_err()
+        );
+        // Layout: half-resolution chroma, packed P010 first.
+        let layout = planar_plane_layout(VideoFormat::P010, [1920, 1080]);
+        assert_eq!(layout[0].0, [1920, 1080]);
+        assert_eq!(layout[1].0, [960, 540]);
+        assert_eq!(layout[0].1[0], TextureFormat::Rg8Unorm);
+        assert_eq!(planar_plane_layout(VideoFormat::Yuv420p, [4, 4]).len(), 3);
+        assert_eq!(
+            planar_plane_mode(VideoFormat::P010, 1, TextureFormat::Rg16Unorm),
+            7
+        );
+        assert_eq!(
+            planar_plane_mode(VideoFormat::Nv12, 1, TextureFormat::Rg8Unorm),
+            1
+        );
+        assert!(validate_planar_size([4, 4]).is_ok());
+        assert!(validate_planar_size([5, 4]).is_err());
     }
 
     #[test]

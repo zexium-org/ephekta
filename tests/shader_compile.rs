@@ -110,6 +110,7 @@ fn shaders() -> Vec<(&'static str, String)> {
             "temporal",
             include_str!("../src/shader/temporal.slang").into(),
         ),
+        ("planar", include_str!("../src/shader/planar.slang").into()),
     ]
 }
 
