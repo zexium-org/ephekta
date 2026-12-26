@@ -23,7 +23,11 @@
 //! `#[non_exhaustive]`: construct structs through their
 //! constructors and `with_*` methods (fields stay public for
 //! reading and adjustment), and match enums with a wildcard arm.
-//! New variants and fields are then non-breaking additions.
+//! New variants and fields are then non-breaking additions. The
+//! frame's internal pass list is not public API: barriers come
+//! from ngpu `declare_uses`, so there is no graph for a caller to
+//! inspect or influence; recorded operations simply execute in
+//! recording order.
 //!
 //! Compute pipelines are created lazily on first use, not in
 //! [`Ephekta::new`]: a compositing-only caller never compiles the
@@ -53,7 +57,7 @@ pub mod temporal;
 
 pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
 pub use geometry::{Instance, Shape};
-pub use graph::{Graph, Pass};
+use graph::{Graph, Pass};
 pub use import::{ImportedFrame, ImportedTexture};
 pub use lighting::{Light, LightingOptions, LitQuad, ShadowMode};
 /// The ngpu this crate was built against, re-exported so callers
@@ -378,9 +382,9 @@ pub struct Ephekta {
     pool: TexturePool,
     pipelines: PipelineCache,
     /// SVGF history: (shaded, visibility, size) of the previous frame.
-    history: RefCell<Option<(PooledTexture, PooledTexture, [u32; 2])>>,
+    history: Option<(PooledTexture, PooledTexture, [u32; 2])>,
     /// TAA history: (resolved, size) of the previous frame.
-    taa_history: RefCell<Option<(PooledTexture, [u32; 2])>>,
+    taa_history: Option<(PooledTexture, [u32; 2])>,
     /// Reusable per-frame scratch buffers (params, geometry, lighting).
     /// An entry is handed out again only after the submission that last
     /// used it has completed, so a host `write_buffer` into it can never
@@ -729,8 +733,8 @@ impl Ephekta {
             queue: queue.clone(),
             pool: TexturePool::new(device, queue, budget_bytes),
             pipelines,
-            history: RefCell::new(None),
-            taa_history: RefCell::new(None),
+            history: None,
+            taa_history: None,
             scratch_pool: RefCell::new(Vec::new()),
         }
     }
@@ -745,25 +749,10 @@ impl Ephekta {
 
     /// Begin recording a frame.
     ///
-    /// Several frames may be recorded at the same time from one
-    /// context (for example a preview frame and an export frame
-    /// recorded alternately); recording only stores operations, and
-    /// each [`Frame::finish`] encodes and submits independently.
-    ///
-    /// Temporal history (TAA and SVGF) is shared by the context and
-    /// is consumed and replaced at `finish` time, not at `begin`
-    /// time. Finish order therefore defines the history chain: the
-    /// first frame to finish accumulates against the retained
-    /// history and installs its own result, and the next frame to
-    /// finish accumulates against that. Interleaving two temporal
-    /// streams on one context mixes their history; use separate
-    /// contexts (or [`Ephekta::reset_history`] between finishes)
-    /// when streams must stay independent.
-    ///
     /// # Errors
     ///
     /// Frame size contains zero.
-    pub fn begin(&self, desc: FrameDesc) -> Result<Frame<'_>> {
+    pub fn begin(&mut self, desc: FrameDesc) -> Result<Frame<'_>> {
         if desc.size[0] == 0 || desc.size[1] == 0 {
             return Err(Error::InvalidSize(desc.size));
         }
@@ -793,13 +782,9 @@ impl Ephekta {
     /// Idempotent, and safe while the previous submission is still
     /// in flight: the history textures return to the pool and are
     /// not reused until the work that wrote them has retired.
-    ///
-    /// May be called while frames are recorded but not yet
-    /// finished; it affects the next `finish` that would have
-    /// consumed the discarded history.
-    pub fn reset_history(&self) {
-        *self.history.borrow_mut() = None;
-        *self.taa_history.borrow_mut() = None;
+    pub fn reset_history(&mut self) {
+        self.history = None;
+        self.taa_history = None;
     }
 
     /// Whether the submission behind `fence` has completed on the GPU.
@@ -856,10 +841,25 @@ enum FrameOp {
     Upscale(UpscaleOptions),
 }
 
+impl FrameOp {
+    /// The internal pass this operation records as; used to verify
+    /// the recorded pass order against the operations at finish.
+    const fn pass(&self) -> Pass {
+        match self {
+            Self::Layer(_) => Pass::Composite,
+            Self::Instances(_) => Pass::Geometry,
+            Self::Effect(_) => Pass::Post,
+            Self::Lighting(_) => Pass::Lighting,
+            Self::Taa(_) => Pass::Temporal,
+            Self::Upscale(_) => Pass::Upscale,
+        }
+    }
+}
+
 /// Frame being recorded. Operations are stored and encoded at
 /// [`Frame::finish`] in recording order.
 pub struct Frame<'a> {
-    fx: &'a Ephekta,
+    fx: &'a mut Ephekta,
     desc: FrameDesc,
     /// Working size at the current recording point: `desc.size`
     /// until an upscale is recorded, its target afterwards.
@@ -1420,7 +1420,7 @@ impl Frame<'_> {
 
     #[expect(clippy::too_many_lines)]
     fn encode_lighting(
-        &self,
+        &mut self,
         encoder: &mut ngpu::api::CommandEncoder,
         working: PooledTexture,
         scene: &lighting::LightingScene,
@@ -1543,7 +1543,7 @@ impl Frame<'_> {
         // SVGF: temporal accumulation, then a-trous iterations.
         let mut current = shaded;
         if scene.options.temporal_alpha < 1.0
-            && let Some((history, history_vis, history_size)) = self.fx.history.borrow_mut().take()
+            && let Some((history, history_vis, history_size)) = self.fx.history.take()
             && history_size == [w, h]
         {
             let dst = self.acquire("ephekta-temporal", [w, h])?;
@@ -1644,7 +1644,7 @@ impl Frame<'_> {
             ]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
-        *self.fx.history.borrow_mut() = Some((current, vis, [w, h]));
+        self.fx.history = Some((current, vis, [w, h]));
         Ok(out)
     }
 
@@ -2253,13 +2253,13 @@ impl Frame<'_> {
     /// TAA resolve at the current working size; retains the resolved
     /// image as next frame's history.
     fn encode_taa(
-        &self,
+        &mut self,
         encoder: &mut ngpu::api::CommandEncoder,
         mut working: PooledTexture,
         options: TaaOptions,
     ) -> Result<PooledTexture> {
         let size = [working.texture().width(), working.texture().height()];
-        let history = match self.fx.taa_history.borrow_mut().take() {
+        let history = match self.fx.taa_history.take() {
             Some((texture, history_size)) if history_size == size => Some(texture),
             _ => None,
         };
@@ -2290,7 +2290,7 @@ impl Frame<'_> {
             &[],
             12,
         )?;
-        *self.fx.taa_history.borrow_mut() = Some((copy, size));
+        self.fx.taa_history = Some((copy, size));
         Ok(working)
     }
 
@@ -2310,6 +2310,12 @@ impl Frame<'_> {
             pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
+
+        debug_assert!(
+            self.graph
+                .verify_recording_order(self.ops.iter().map(FrameOp::pass)),
+            "recorded pass order does not match recorded operations"
+        );
 
         // Execute in recording order. Params buffers stay alive
         // until after submit.
