@@ -65,6 +65,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Compute pipelines are compiled lazily on first use, not in
+`Ephekta::new`: a compositing-only caller never compiles the
+geometry, lighting, or temporal shaders, and shader errors
+surface from the first `Frame::finish` (or `read_pixels`) that
+needs the pipeline. Instances on the same device can share
+compiled pipelines through `Ephekta::pipeline_cache` +
+`Ephekta::with_pipeline_cache` (preview + export), while pools
+and temporal history stay per-instance.
+
 Public enums and the option/description structs are
 `#[non_exhaustive]`: construct structs through their constructors
 and `with_*` methods (fields stay public for reading and

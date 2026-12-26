@@ -76,6 +76,46 @@ fn empty_frame_is_transparent_black() {
 }
 
 #[test]
+fn pipelines_are_lazy_and_shared_between_instances() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let cache = fx.pipeline_cache();
+    // Construction compiles nothing.
+    assert_eq!(cache.created_count(), 0);
+    assert!(cache.pipeline_count() > 2);
+    // An empty linear frame needs only the clear pipeline; the
+    // geometry/lighting/post/temporal shaders stay uncompiled.
+    let out = fx
+        .begin(linear_desc([16, 16]))
+        .expect("begin")
+        .finish()
+        .expect("finish");
+    assert_eq!(cache.created_count(), 1);
+    // Readback compiles exactly one more.
+    let pixels = out.read_pixels(&fx).expect("readback");
+    assert!(pixels.iter().all(|p| *p == [0.0, 0.0, 0.0, 0.0]));
+    assert_eq!(cache.created_count(), 2);
+    // A second instance sharing the cache reuses both pipelines
+    // instead of recompiling them.
+    let mut export = Ephekta::with_pipeline_cache(
+        &device,
+        &queue,
+        ephekta::DEFAULT_POOL_BUDGET,
+        fx.pipeline_cache(),
+    );
+    let out = export
+        .begin(linear_desc([16, 16]))
+        .expect("begin")
+        .finish()
+        .expect("finish");
+    let _ = out.read_pixels(&export).expect("readback");
+    assert_eq!(cache.created_count(), 2);
+    // A fresh instance without sharing starts from zero again.
+    let fresh = Ephekta::new(&device, &queue).expect("ephekta");
+    assert_eq!(fresh.pipeline_cache().created_count(), 0);
+}
+
+#[test]
 fn finish_is_async_and_fence_orders_frames() {
     let Some((device, queue)) = gpu() else { return };
     let mut fx = Ephekta::new(&device, &queue).expect("ephekta");

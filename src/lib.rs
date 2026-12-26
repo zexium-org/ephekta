@@ -25,6 +25,18 @@
 //! reading and adjustment), and match enums with a wildcard arm.
 //! New variants and fields are then non-breaking additions.
 //!
+//! Compute pipelines are created lazily on first use, not in
+//! [`Ephekta::new`]: a compositing-only caller never compiles the
+//! geometry, lighting, or temporal shaders, and a shader failure in
+//! an unused phase cannot stop compositing. The price is that
+//! shader compilation errors surface from the first
+//! [`Frame::finish`] (or [`OutputFrame::read_pixels`]) that needs
+//! the pipeline, instead of from construction. Instances on the
+//! same device can share one [`PipelineCache`] (see
+//! [`Ephekta::pipeline_cache`] and
+//! [`Ephekta::with_pipeline_cache`]) so a preview/export pair does
+//! not compile the same shaders twice.
+//!
 //! [`ngpu`] is re-exported and deliberately tracks ngpu's latest
 //! main (no version pin), so ngpu API changes flow through this
 //! crate; the re-export exists so callers name the exact ngpu types
@@ -56,6 +68,7 @@ pub use temporal::{TaaOptions, UpscaleOptions};
 
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ngpu::api::{
@@ -363,23 +376,7 @@ pub struct Ephekta {
     device: Device,
     queue: Queue,
     pool: TexturePool,
-    clear: ComputePipeline,
-    composite: ComputePipeline,
-    output: ComputePipeline,
-    readback: ComputePipeline,
-    geom_cull: ComputePipeline,
-    geom_bin_count: ComputePipeline,
-    geom_scan: ComputePipeline,
-    geom_bin_fill: ComputePipeline,
-    geom_raster: ComputePipeline,
-    geom_resolve: ComputePipeline,
-    post: ComputePipeline,
-    light_visibility: ComputePipeline,
-    light_shade: ComputePipeline,
-    light_temporal: ComputePipeline,
-    light_atrous: ComputePipeline,
-    light_shade_rt: Option<ComputePipeline>,
-    temporal: ComputePipeline,
+    pipelines: PipelineCache,
     /// SVGF history: (shaded, visibility, size) of the previous frame.
     history: Option<(PooledTexture, PooledTexture, [u32; 2])>,
     /// TAA history: (resolved, size) of the previous frame.
@@ -401,6 +398,267 @@ struct ScratchBuffer {
 /// Cap on retained scratch buffers; geometry tile lists alone can
 /// reach tens of MiB, so the largest entries are evicted past this.
 const SCRATCH_POOL_BUDGET: u64 = 128 << 20;
+
+/// One compute pipeline ephekta can create. Creation is lazy: a
+/// kind is compiled the first time a frame (or readback) needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineKind {
+    Clear,
+    Composite,
+    Output,
+    Readback,
+    GeomCull,
+    GeomBinCount,
+    GeomScan,
+    GeomBinFill,
+    GeomRaster,
+    GeomResolve,
+    Post,
+    LightVisibility,
+    LightShade,
+    LightTemporal,
+    LightAtrous,
+    LightShadeRt,
+    Temporal,
+}
+
+impl PipelineKind {
+    /// Total number of pipelines in a fully warmed cache.
+    const COUNT: usize = 17;
+
+    fn create(self, device: &Device) -> Result<ComputePipeline> {
+        match self {
+            Self::Clear => pipeline(device, "ephekta-clear", include_str!("shader/clear.slang")),
+            Self::Composite => pipeline(
+                device,
+                "ephekta-composite",
+                include_str!("shader/composite.slang"),
+            ),
+            Self::Output => pipeline(
+                device,
+                "ephekta-output",
+                include_str!("shader/output.slang"),
+            ),
+            Self::Readback => pipeline(
+                device,
+                "ephekta-readback",
+                include_str!("shader/readback.slang"),
+            ),
+            Self::GeomCull => geom_pipeline(
+                device,
+                "ephekta-geom-cull",
+                include_str!("shader/geom_cull.slang"),
+            ),
+            Self::GeomBinCount => geom_pipeline(
+                device,
+                "ephekta-geom-bin-count",
+                include_str!("shader/geom_bin_count.slang"),
+            ),
+            Self::GeomScan => geom_pipeline(
+                device,
+                "ephekta-geom-scan",
+                include_str!("shader/geom_scan.slang"),
+            ),
+            Self::GeomBinFill => geom_pipeline(
+                device,
+                "ephekta-geom-bin-fill",
+                include_str!("shader/geom_bin_fill.slang"),
+            ),
+            Self::GeomRaster => geom_pipeline(
+                device,
+                "ephekta-geom-raster",
+                include_str!("shader/geom_raster.slang"),
+            ),
+            Self::GeomResolve => pipeline(
+                device,
+                "ephekta-geom-resolve",
+                include_str!("shader/geom_resolve.slang"),
+            ),
+            Self::Post => pipeline(device, "ephekta-post", include_str!("shader/post.slang")),
+            Self::LightVisibility => lighting_pipeline(
+                device,
+                "ephekta-light-visibility",
+                include_str!("shader/lighting_visibility.slang"),
+            ),
+            Self::LightShade => lighting_pipeline(
+                device,
+                "ephekta-light-shade",
+                include_str!("shader/lighting_shade.slang"),
+            ),
+            Self::LightTemporal => lighting_pipeline(
+                device,
+                "ephekta-light-temporal",
+                include_str!("shader/lighting_temporal.slang"),
+            ),
+            Self::LightAtrous => lighting_pipeline(
+                device,
+                "ephekta-light-atrous",
+                include_str!("shader/lighting_atrous.slang"),
+            ),
+            Self::LightShadeRt => lighting_pipeline(
+                device,
+                "ephekta-light-shade-rt",
+                include_str!("shader/lighting_rt.slang"),
+            ),
+            Self::Temporal => pipeline(
+                device,
+                "ephekta-temporal",
+                include_str!("shader/temporal.slang"),
+            ),
+        }
+    }
+}
+
+/// Lazily created compute pipelines, shareable between [`Ephekta`]
+/// instances on the same device.
+///
+/// Obtain one from [`Ephekta::pipeline_cache`] and pass it to
+/// [`Ephekta::with_pipeline_cache`] for another instance (preview +
+/// export, say): pipelines the first instance already compiled are
+/// reused instead of recompiled, and pipelines neither instance
+/// uses are never compiled at all. Cloning a cache is cheap; all
+/// clones share the same pipelines.
+///
+/// A cache is bound to the device of the instance it came from.
+/// Passing it to an instance built on a different device makes
+/// pipeline creation and binding fail validation at submit time;
+/// share caches only between instances on one device.
+#[derive(Clone)]
+pub struct PipelineCache {
+    inner: Arc<Mutex<PipelineCacheInner>>,
+}
+
+struct PipelineCacheInner {
+    device: Device,
+    clear: Option<ComputePipeline>,
+    composite: Option<ComputePipeline>,
+    output: Option<ComputePipeline>,
+    readback: Option<ComputePipeline>,
+    geom_cull: Option<ComputePipeline>,
+    geom_bin_count: Option<ComputePipeline>,
+    geom_scan: Option<ComputePipeline>,
+    geom_bin_fill: Option<ComputePipeline>,
+    geom_raster: Option<ComputePipeline>,
+    geom_resolve: Option<ComputePipeline>,
+    post: Option<ComputePipeline>,
+    light_visibility: Option<ComputePipeline>,
+    light_shade: Option<ComputePipeline>,
+    light_temporal: Option<ComputePipeline>,
+    light_atrous: Option<ComputePipeline>,
+    light_shade_rt: Option<ComputePipeline>,
+    temporal: Option<ComputePipeline>,
+    created: usize,
+}
+
+impl PipelineCache {
+    fn new(device: &Device) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PipelineCacheInner {
+                device: device.clone(),
+                clear: None,
+                composite: None,
+                output: None,
+                readback: None,
+                geom_cull: None,
+                geom_bin_count: None,
+                geom_scan: None,
+                geom_bin_fill: None,
+                geom_raster: None,
+                geom_resolve: None,
+                post: None,
+                light_visibility: None,
+                light_shade: None,
+                light_temporal: None,
+                light_atrous: None,
+                light_shade_rt: None,
+                temporal: None,
+                created: 0,
+            })),
+        }
+    }
+
+    /// Pipelines compiled so far, out of
+    /// [`Self::pipeline_count`]. Zero right after
+    /// [`Ephekta::new`]; grows on first use of each phase.
+    #[must_use]
+    pub fn created_count(&self) -> usize {
+        self.lock().created
+    }
+
+    /// Total pipelines a fully warmed cache holds.
+    #[must_use]
+    pub const fn pipeline_count(&self) -> usize {
+        PipelineKind::COUNT
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PipelineCacheInner> {
+        // A poisoned lock only means another thread panicked while
+        // compiling; the slots are still consistent (a pipeline is
+        // stored only after creation succeeds), so keep using it.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The pipeline for `kind`, compiling and caching it on first
+    /// use. The returned handle is a cheap shared reference.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard must stay held across compilation so two instances cannot compile the same pipeline twice"
+    )]
+    fn get(&self, kind: PipelineKind) -> Result<ComputePipeline> {
+        let mut guard = self.lock();
+        // Destructure so the slot borrow does not block `created`.
+        let PipelineCacheInner {
+            device,
+            clear,
+            composite,
+            output,
+            readback,
+            geom_cull,
+            geom_bin_count,
+            geom_scan,
+            geom_bin_fill,
+            geom_raster,
+            geom_resolve,
+            post,
+            light_visibility,
+            light_shade,
+            light_temporal,
+            light_atrous,
+            light_shade_rt,
+            temporal,
+            created,
+        } = &mut *guard;
+        let slot = match kind {
+            PipelineKind::Clear => clear,
+            PipelineKind::Composite => composite,
+            PipelineKind::Output => output,
+            PipelineKind::Readback => readback,
+            PipelineKind::GeomCull => geom_cull,
+            PipelineKind::GeomBinCount => geom_bin_count,
+            PipelineKind::GeomScan => geom_scan,
+            PipelineKind::GeomBinFill => geom_bin_fill,
+            PipelineKind::GeomRaster => geom_raster,
+            PipelineKind::GeomResolve => geom_resolve,
+            PipelineKind::Post => post,
+            PipelineKind::LightVisibility => light_visibility,
+            PipelineKind::LightShade => light_shade,
+            PipelineKind::LightTemporal => light_temporal,
+            PipelineKind::LightAtrous => light_atrous,
+            PipelineKind::LightShadeRt => light_shade_rt,
+            PipelineKind::Temporal => temporal,
+        };
+        if let Some(pipeline) = slot {
+            return Ok(pipeline.clone());
+        }
+        // Compile while holding the lock: first use of one pipeline
+        // serializes against other first uses, which is preferable
+        // to compiling the same shader twice from two instances.
+        let pipeline = kind.create(device)?;
+        *created += 1;
+        *slot = Some(pipeline.clone());
+        Ok(pipeline)
+    }
+}
 
 fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
     let source = format!("{}{}", include_str!("shader/geom_common.slang"), entry);
@@ -425,98 +683,64 @@ fn pipeline(device: &Device, label: &str, source: &str) -> Result<ComputePipelin
 }
 
 impl Ephekta {
+    /// Create a context. No shaders are compiled here: pipelines
+    /// are created lazily on first use (see [`PipelineCache`]), so
+    /// construction cannot fail on a shader this caller never uses.
+    /// The `Result` is kept for signature stability.
+    ///
     /// # Errors
     ///
-    /// Shader compilation or pipeline creation fails.
+    /// Currently none; kept fallible so future construction-time
+    /// setup does not break callers.
     pub fn new(device: &Device, queue: &Queue) -> Result<Self> {
         Self::with_pool_budget(device, queue, DEFAULT_POOL_BUDGET)
     }
 
+    /// [`Self::new`] with an explicit intermediate texture pool
+    /// budget in bytes.
+    ///
     /// # Errors
     ///
-    /// Shader compilation or pipeline creation fails.
+    /// As [`Self::new`].
     pub fn with_pool_budget(device: &Device, queue: &Queue, budget_bytes: u64) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::with_pipeline_cache(
+            device,
+            queue,
+            budget_bytes,
+            PipelineCache::new(device),
+        ))
+    }
+
+    /// Create a context sharing `pipelines` with another instance
+    /// on the same `device` (see [`PipelineCache`]): already
+    /// compiled pipelines are reused, the rest still compile
+    /// lazily on first use by either instance. The texture pool,
+    /// temporal history, and scratch pool stay per-instance, so a
+    /// preview and an export instance do not share history.
+    #[must_use]
+    pub fn with_pipeline_cache(
+        device: &Device,
+        queue: &Queue,
+        budget_bytes: u64,
+        pipelines: PipelineCache,
+    ) -> Self {
+        Self {
             device: device.clone(),
             queue: queue.clone(),
             pool: TexturePool::new(device, queue, budget_bytes),
-            clear: pipeline(device, "ephekta-clear", include_str!("shader/clear.slang"))?,
-            composite: pipeline(
-                device,
-                "ephekta-composite",
-                include_str!("shader/composite.slang"),
-            )?,
-            output: pipeline(
-                device,
-                "ephekta-output",
-                include_str!("shader/output.slang"),
-            )?,
-            readback: pipeline(
-                device,
-                "ephekta-readback",
-                include_str!("shader/readback.slang"),
-            )?,
-            geom_cull: geom_pipeline(
-                device,
-                "ephekta-geom-cull",
-                include_str!("shader/geom_cull.slang"),
-            )?,
-            geom_bin_count: geom_pipeline(
-                device,
-                "ephekta-geom-bin-count",
-                include_str!("shader/geom_bin_count.slang"),
-            )?,
-            geom_scan: geom_pipeline(
-                device,
-                "ephekta-geom-scan",
-                include_str!("shader/geom_scan.slang"),
-            )?,
-            geom_bin_fill: geom_pipeline(
-                device,
-                "ephekta-geom-bin-fill",
-                include_str!("shader/geom_bin_fill.slang"),
-            )?,
-            geom_raster: geom_pipeline(
-                device,
-                "ephekta-geom-raster",
-                include_str!("shader/geom_raster.slang"),
-            )?,
-            geom_resolve: pipeline(
-                device,
-                "ephekta-geom-resolve",
-                include_str!("shader/geom_resolve.slang"),
-            )?,
-            post: pipeline(device, "ephekta-post", include_str!("shader/post.slang"))?,
-            light_visibility: lighting_pipeline(
-                device,
-                "ephekta-light-visibility",
-                include_str!("shader/lighting_visibility.slang"),
-            )?,
-            light_shade: lighting_pipeline(
-                device,
-                "ephekta-light-shade",
-                include_str!("shader/lighting_shade.slang"),
-            )?,
-            light_temporal: lighting_pipeline(
-                device,
-                "ephekta-light-temporal",
-                include_str!("shader/lighting_temporal.slang"),
-            )?,
-            light_atrous: lighting_pipeline(
-                device,
-                "ephekta-light-atrous",
-                include_str!("shader/lighting_atrous.slang"),
-            )?,
-            light_shade_rt: None,
-            temporal: pipeline(
-                device,
-                "ephekta-temporal",
-                include_str!("shader/temporal.slang"),
-            )?,
+            pipelines,
             history: None,
             taa_history: None,
             scratch_pool: RefCell::new(Vec::new()),
-        })
+        }
+    }
+
+    /// This instance's pipeline cache, for sharing with another
+    /// instance on the same device via
+    /// [`Self::with_pipeline_cache`]. Cheap to clone.
+    #[must_use]
+    pub fn pipeline_cache(&self) -> PipelineCache {
+        self.pipelines.clone()
     }
 
     /// Begin recording a frame.
@@ -910,7 +1134,7 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("post aux"))?;
         let mut pass = encoder.begin_compute_pass(Some("ephekta-post"));
-        pass.set_pipeline(&self.fx.post);
+        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Post)?);
         pass.set_bindings(
             &[
                 dst_id,
@@ -1223,7 +1447,7 @@ impl Frame<'_> {
         let vis = self.acquire("ephekta-visibility", [w, h])?;
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-lighting"));
-            pass.set_pipeline(&self.fx.light_visibility);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightVisibility)?);
             pass.set_bindings(
                 &[
                     vis.texture()
@@ -1268,30 +1492,22 @@ impl Frame<'_> {
         match scene.options.shadow_mode {
             ShadowMode::Analytic => {
                 let mut pass = encoder.begin_compute_pass(Some("ephekta-shade"));
-                pass.set_pipeline(&self.fx.light_shade);
+                pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightShade)?);
                 pass.set_bindings(&shade_ids, &[w, h, quad_count, light_count, samples]);
                 pass.declare_uses(&shade_uses);
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
             ShadowMode::RayQuery => {
+                // Compile (first use only) before encoding the AS
+                // builds, so a shader failure leaves the encoder
+                // untouched.
+                let pipeline = self.fx.pipelines.get(PipelineKind::LightShadeRt)?;
                 let tlas = self.build_tlas(encoder, scene)?;
-                if self.fx.light_shade_rt.is_none() {
-                    self.fx.light_shade_rt = Some(lighting_pipeline(
-                        &self.fx.device,
-                        "ephekta-light-shade-rt",
-                        include_str!("shader/lighting_rt.slang"),
-                    )?);
-                }
-                let pipeline = self
-                    .fx
-                    .light_shade_rt
-                    .as_ref()
-                    .ok_or(Error::RayQueryUnsupported)?;
                 let tlas_id = tlas.bindless_id().ok_or(Error::MissingBindlessId("tlas"))?;
                 let mut ids = vec![tlas_id];
                 ids.extend_from_slice(&shade_ids);
                 let mut pass = encoder.begin_compute_pass(Some("ephekta-shade-rt"));
-                pass.set_pipeline(pipeline);
+                pass.set_pipeline(&pipeline);
                 pass.set_bindings(&ids, &[w, h, quad_count, light_count, samples]);
                 pass.declare_uses(&shade_uses);
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
@@ -1313,7 +1529,7 @@ impl Frame<'_> {
         {
             let dst = self.acquire("ephekta-temporal", [w, h])?;
             let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
-            pass.set_pipeline(&self.fx.light_temporal);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightTemporal)?);
             pass.set_bindings(
                 &[
                     dst.texture()
@@ -1350,7 +1566,7 @@ impl Frame<'_> {
         for iteration in 0..scene.options.denoise_iterations {
             let dst = self.acquire("ephekta-atrous", [w, h])?;
             let mut pass = encoder.begin_compute_pass(Some("ephekta-atrous"));
-            pass.set_pipeline(&self.fx.light_atrous);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightAtrous)?);
             pass.set_bindings(
                 &[
                     dst.texture()
@@ -1379,7 +1595,7 @@ impl Frame<'_> {
         let out = self.acquire("ephekta-lit", [w, h])?;
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-lit-copy"));
-            pass.set_pipeline(&self.fx.light_temporal);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightTemporal)?);
             pass.set_bindings(
                 &[
                     out.texture()
@@ -1519,7 +1735,7 @@ impl Frame<'_> {
         sharpness: f32,
     ) -> Result<()> {
         let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
-        pass.set_pipeline(&self.fx.temporal);
+        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Temporal)?);
         pass.set_bindings(
             &[
                 dst.texture()
@@ -1579,7 +1795,7 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("output"))?;
         let mut pass = encoder.begin_compute_pass(Some("ephekta-output"));
-        pass.set_pipeline(&self.fx.output);
+        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Output)?);
         let words = [
             w,
             h,
@@ -1730,7 +1946,7 @@ impl Frame<'_> {
         encoder.clear_buffer(&tile_count, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-geom"));
-            pass.set_pipeline(&self.fx.geom_cull);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomCull)?);
             pass.set_bindings(&[inst_id, vis_id, counter_id], &[count, w, h]);
             pass.declare_uses(&[
                 ResourceUse::buffer(&instances, Access::READ),
@@ -1739,7 +1955,7 @@ impl Frame<'_> {
             ]);
             pass.dispatch_workgroups(groups, 1, 1);
 
-            pass.set_pipeline(&self.fx.geom_bin_count);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinCount)?);
             pass.set_bindings(&[inst_id, vis_id, counter_id, count_id], &[count, w, h]);
             pass.declare_uses(&[
                 ResourceUse::buffer(&instances, Access::READ),
@@ -1749,7 +1965,7 @@ impl Frame<'_> {
             ]);
             pass.dispatch_workgroups(groups, 1, 1);
 
-            pass.set_pipeline(&self.fx.geom_scan);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomScan)?);
             pass.set_bindings(&[count_id, start_id], &[tiles]);
             pass.declare_uses(&[
                 ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
@@ -1757,7 +1973,7 @@ impl Frame<'_> {
             ]);
             pass.dispatch_workgroups(1, 1, 1);
 
-            pass.set_pipeline(&self.fx.geom_bin_fill);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinFill)?);
             pass.set_bindings(
                 &[inst_id, vis_id, counter_id, count_id, start_id, list_id],
                 &[count, w, h, capacity_u32],
@@ -1776,7 +1992,7 @@ impl Frame<'_> {
             let atlas_id = atlas
                 .bindless_id(ResourceAccess::Read, 0)
                 .ok_or(Error::MissingBindlessId("atlas"))?;
-            pass.set_pipeline(&self.fx.geom_raster);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomRaster)?);
             pass.set_bindings(
                 &[
                     accum
@@ -1806,7 +2022,7 @@ impl Frame<'_> {
             ]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
 
-            pass.set_pipeline(&self.fx.geom_resolve);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomResolve)?);
             pass.set_bindings(
                 &[
                     working
@@ -1856,7 +2072,10 @@ impl Frame<'_> {
     ///
     /// # Errors
     ///
-    /// Pool exhaustion, missing bindless id, or submit failure.
+    /// Pool exhaustion, missing bindless id, submit failure, or —
+    /// on first use of a phase — shader compilation / pipeline
+    /// creation failure for that phase's pipeline (pipelines are
+    /// lazy; see [`PipelineCache`]).
     pub fn finish(self) -> Result<OutputFrame> {
         let finished = self.finish_impl(None)?;
         // finish_impl without a target always returns the pooled
@@ -1993,7 +2212,7 @@ impl Frame<'_> {
         }
         ids[4] = Self::buffer_id(&params, ResourceAccess::Read, "composite params")?;
         let mut pass = encoder.begin_compute_pass(Some("ephekta-composite"));
-        pass.set_pipeline(&self.fx.composite);
+        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Composite)?);
         pass.set_bindings(&ids, &[]);
         let mut uses = vec![
             ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
@@ -2067,7 +2286,7 @@ impl Frame<'_> {
         let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-clear"));
-            pass.set_pipeline(&self.fx.clear);
+            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Clear)?);
             pass.set_bindings(&[working_id], &[w, h]);
             pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
@@ -2349,7 +2568,9 @@ impl OutputFrame {
     ///
     /// # Errors
     ///
-    /// Missing bindless id, submit, or readback failure.
+    /// Missing bindless id, submit, or readback failure; on first
+    /// readback, readback shader compilation failure (pipelines
+    /// are lazy; see [`PipelineCache`]).
     pub fn read_pixels(&self, fx: &Ephekta) -> Result<Vec<[f32; 4]>> {
         let [w, h] = self.size;
         let bytes = u64::from(w) * u64::from(h) * 16;
@@ -2370,7 +2591,7 @@ impl OutputFrame {
         let mut encoder = fx.device.create_command_encoder(Some("ephekta-readback"));
         {
             let mut pass = encoder.begin_compute_pass(Some("ephekta-readback"));
-            pass.set_pipeline(&fx.readback);
+            pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
             pass.set_bindings(&[source_id, output_id], &[w, h]);
             pass.declare_uses(&[
                 ResourceUse::texture(self.texture(), Access::READ | Access::SAMPLED),
