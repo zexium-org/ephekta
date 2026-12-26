@@ -26,6 +26,9 @@ mod common;
 // test binaries already run there. On plain Linux without an adapter
 // the included copies skip like the originals.
 #[cfg(target_os = "linux")]
+#[path = "frame_stats.rs"]
+mod frame_stats;
+#[cfg(target_os = "linux")]
 #[path = "history_reset.rs"]
 mod history_reset;
 #[cfg(target_os = "linux")]

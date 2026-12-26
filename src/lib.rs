@@ -77,7 +77,7 @@ pub use temporal::{TaaOptions, UpscaleOptions};
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ngpu::api::{
     Access, Buffer, BufferDesc, BufferFlags, BufferKind, ComputePipeline, ComputePipelineDesc,
@@ -86,6 +86,9 @@ use ngpu::api::{
 };
 
 /// Default intermediate texture pool budget: sixteen 4K `Rgba16Float` frames.
+///
+/// The budget caps checked-out plus retained intermediate textures
+/// (see [`Ephekta::with_pool_budget`] for the exhaustion behavior).
 pub const DEFAULT_POOL_BUDGET: u64 = 1 << 30;
 
 /// A pooled intermediate texture under shared ownership. Temporal
@@ -94,6 +97,82 @@ pub const DEFAULT_POOL_BUDGET: u64 = 1 << 30;
 /// copy-on-writes before any later in-place operation would mutate
 /// the retained history. See `Frame::ensure_unique_working`.
 type SharedTexture = Arc<PooledTexture>;
+
+/// What one finished frame cost to encode.
+///
+/// Returned by [`OutputFrame::stats`], [`TargetFrame::stats`], and
+/// [`PlanarOutputFrame::stats`]; every `finish*` variant reports
+/// the frame it submitted. Counts are structural
+/// (passes/dispatches/allocations), not GPU timings: they change
+/// when the encoding changes, on any adapter, so a CI assertion on
+/// them catches pass-count regressions that wall-clock numbers on
+/// software adapters cannot. Also useful for sizing pools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameStats {
+    /// Operations recorded on the frame (layers, instances,
+    /// effects, lighting, TAA, upscale), excluding the clear and
+    /// the output conversion.
+    pub recorded_ops: usize,
+    /// Compute passes encoded, including the clear and the output
+    /// conversion (one per plane for planar output).
+    pub passes: usize,
+    /// `dispatch_workgroups` calls encoded.
+    pub dispatches: usize,
+    /// Total workgroups across all dispatches.
+    pub workgroups: u64,
+    /// Intermediate textures checked out of the pool while encoding
+    /// (working, post/lighting/TAA intermediates, output). A reused
+    /// texture counts again on each checkout.
+    pub pooled_textures_acquired: usize,
+    /// Estimated bytes of those checkouts (`Rgba16Float`, driver
+    /// padding excluded), summed over checkouts.
+    pub pooled_texture_bytes_acquired: u64,
+    /// Scratch buffers obtained for this frame (params, geometry,
+    /// lighting), split into newly created and pool-reused below.
+    pub scratch_buffers: usize,
+    /// Of [`Self::scratch_buffers`], how many were newly created
+    /// because no completed pool entry fit.
+    pub scratch_buffers_created: usize,
+    /// Of [`Self::scratch_buffers`], how many were reused from the
+    /// scratch pool.
+    pub scratch_buffers_reused: usize,
+    /// Total size of the scratch buffers obtained, in bytes.
+    pub scratch_bytes: u64,
+    /// Pipelines compiled during this `finish` (lazy first use).
+    /// Zero once every phase the frame uses is warmed up; a
+    /// nonzero value explains a one-frame CPU spike.
+    pub pipelines_created: usize,
+    /// Pool snapshot after submit: estimated bytes checked out
+    /// (including this frame's pooled output, when it has one, and
+    /// retained temporal history) and retained for reuse. See
+    /// [`PoolStats`].
+    pub pool: PoolStats,
+    /// CPU time in the encode + submit phase of `finish`
+    /// (target validation, planar plane allocation, and any
+    /// waiting are excluded).
+    pub cpu_encode_submit: Duration,
+}
+
+/// Intermediate texture pool occupancy.
+///
+/// From [`Ephekta::texture_pool_stats`] or [`FrameStats::pool`].
+/// Byte counts are estimates (`width * height *
+/// bytes-per-pixel`, driver padding excluded) — the same
+/// accounting the budget enforces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PoolStats {
+    /// Estimated bytes currently checked out (working/output
+    /// textures of in-flight or retained frames, temporal history).
+    pub live_bytes: u64,
+    /// Estimated bytes retained in the pool for reuse. These are
+    /// evicted oldest-first when a new checkout needs the budget.
+    pub pooled_bytes: u64,
+    /// The budget capping `live_bytes + pooled_bytes` (see
+    /// [`Ephekta::with_pool_budget`]).
+    pub budget_bytes: u64,
+}
 
 /// All failures are reported here; the crate does not panic.
 #[derive(Debug)]
@@ -545,6 +624,7 @@ pub struct Ephekta {
     device: Device,
     queue: Queue,
     pool: TexturePool,
+    pool_budget: u64,
     pipelines: PipelineCache,
     /// SVGF history: (shaded, visibility, size) of the previous frame.
     history: RefCell<Option<(SharedTexture, SharedTexture, [u32; 2])>>,
@@ -878,6 +958,27 @@ impl Ephekta {
     /// [`Self::new`] with an explicit intermediate texture pool
     /// budget in bytes.
     ///
+    /// The budget caps checked-out plus retained intermediate
+    /// textures (working, post/lighting/TAA intermediates, pooled
+    /// output, temporal history), accounted by estimated bytes.
+    /// Exhaustion behavior is fixed:
+    ///
+    /// - A checkout that fits once retained textures are evicted
+    ///   succeeds: retained entries are evicted oldest-first
+    ///   (destroyed) to make room. The pool never waits for
+    ///   in-flight work and never exceeds the budget.
+    /// - A checkout that cannot fit even with an empty retained
+    ///   pool — checked-out bytes alone plus the request exceed
+    ///   the budget — fails the `finish*` call with
+    ///   [`Error::Ngpu`] ("texture pool exhausted: … bytes
+    ///   requested, budget … bytes"). The frame is not submitted. Holding many [`OutputFrame`]s (or a large
+    ///   history) while finishing more frames is how this is hit;
+    ///   dropping outputs, waiting, or raising the budget are the
+    ///   remedies.
+    ///
+    /// [`Self::texture_pool_stats`] reports current occupancy;
+    /// [`FrameStats::pool`] snapshots it after each submit.
+    ///
     /// # Errors
     ///
     /// As [`Self::new`].
@@ -907,6 +1008,7 @@ impl Ephekta {
             device: device.clone(),
             queue: queue.clone(),
             pool: TexturePool::new(device, queue, budget_bytes),
+            pool_budget: budget_bytes,
             pipelines,
             history: RefCell::new(None),
             taa_history: RefCell::new(None),
@@ -958,6 +1060,7 @@ impl Ephekta {
             taa_recorded: false,
             upscale_recorded: false,
             scratch: RefCell::new(Vec::new()),
+            stats: RefCell::new(FrameStats::default()),
         })
     }
 
@@ -1020,6 +1123,19 @@ impl Ephekta {
             pool.iter().map(|entry| entry.buffer.size()).sum(),
         )
     }
+
+    /// Intermediate texture pool occupancy against its budget.
+    /// See [`Self::with_pool_budget`] for what happens when the
+    /// budget is exhausted.
+    #[must_use]
+    pub fn texture_pool_stats(&self) -> PoolStats {
+        let stats = self.pool.stats();
+        PoolStats {
+            live_bytes: stats.live_bytes,
+            pooled_bytes: stats.pooled_bytes,
+            budget_bytes: self.pool_budget,
+        }
+    }
 }
 
 /// One recorded operation. [`Frame::finish`] executes operations in
@@ -1068,6 +1184,8 @@ pub struct Frame<'a> {
     /// Scratch buffers allocated for this frame; returned to the
     /// [`Ephekta`] pool, tagged with the submission fence, at submit.
     scratch: RefCell<Vec<ScratchBuffer>>,
+    /// Encoding counters accumulated for [`FrameStats`].
+    stats: RefCell<FrameStats>,
 }
 
 const fn matrix_code(matrix: Matrix) -> u32 {
@@ -1356,8 +1474,33 @@ impl Frame<'_> {
         Ok(())
     }
 
+    fn note_pass(&self) {
+        self.stats.borrow_mut().passes += 1;
+    }
+
+    fn note_dispatch(&self, x: u32, y: u32, z: u32) {
+        let mut stats = self.stats.borrow_mut();
+        stats.dispatches += 1;
+        stats.workgroups += u64::from(x) * u64::from(y) * u64::from(z);
+    }
+
+    /// Snapshot the accumulated counters as the finished frame's
+    /// [`FrameStats`], filling in the pool occupancy, pipelines
+    /// compiled during `finish`, and CPU encode+submit time.
+    fn finish_stats(&self, started: Instant, pipelines_before: usize) -> FrameStats {
+        let mut stats = *self.stats.borrow();
+        stats.pipelines_created = self
+            .fx
+            .pipelines
+            .created_count()
+            .saturating_sub(pipelines_before);
+        stats.pool = self.fx.texture_pool_stats();
+        stats.cpu_encode_submit = started.elapsed();
+        stats
+    }
+
     fn acquire(&self, label: &'static str, size: [u32; 2]) -> Result<SharedTexture> {
-        Ok(Arc::new(self.fx.pool.acquire(&TextureDesc {
+        let texture = self.fx.pool.acquire(&TextureDesc {
             label: Some(label),
             width: size[0].max(1),
             height: size[1].max(1),
@@ -1365,7 +1508,13 @@ impl Frame<'_> {
             kind: TextureKind::DirectInterpolated,
             flags: TextureFlags::COPY_SRC,
             mip_levels: 1,
-        })?))
+        })?;
+        let mut stats = self.stats.borrow_mut();
+        stats.pooled_textures_acquired += 1;
+        // Rgba16Float: 8 bytes per pixel, matching pool accounting.
+        stats.pooled_texture_bytes_acquired +=
+            u64::from(size[0].max(1)) * u64::from(size[1].max(1)) * 8;
+        Ok(Arc::new(texture))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1414,6 +1563,7 @@ impl Frame<'_> {
         let aux_id = aux
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("post aux"))?;
+        self.note_pass();
         let mut pass = encoder.begin_compute_pass(Some("ephekta-post"));
         pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Post)?);
         pass.set_bindings(
@@ -1441,6 +1591,7 @@ impl Frame<'_> {
             ResourceUse::buffer(&params_buf, Access::READ),
             ResourceUse::buffer(&lut_buf, Access::READ),
         ]);
+        self.note_dispatch(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
         pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
         Ok(())
     }
@@ -1735,6 +1886,7 @@ impl Frame<'_> {
 
         let vis = self.acquire("ephekta-visibility", [w, h])?;
         {
+            self.note_pass();
             let mut pass = encoder.begin_compute_pass(Some("ephekta-lighting"));
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightVisibility)?);
             pass.set_bindings(
@@ -1750,6 +1902,7 @@ impl Frame<'_> {
                 ResourceUse::texture(vis.texture(), Access::WRITE),
                 ResourceUse::buffer(&quads_buf, Access::READ),
             ]);
+            self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
 
@@ -1780,10 +1933,12 @@ impl Frame<'_> {
         ];
         match scene.options.shadow_mode {
             ShadowMode::Analytic => {
+                self.note_pass();
                 let mut pass = encoder.begin_compute_pass(Some("ephekta-shade"));
                 pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightShade)?);
                 pass.set_bindings(&shade_ids, &[w, h, quad_count, light_count, samples]);
                 pass.declare_uses(&shade_uses);
+                self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             }
             ShadowMode::RayQuery => {
@@ -1795,10 +1950,12 @@ impl Frame<'_> {
                 let tlas_id = tlas.bindless_id().ok_or(Error::MissingBindlessId("tlas"))?;
                 let mut ids = vec![tlas_id];
                 ids.extend_from_slice(&shade_ids);
+                self.note_pass();
                 let mut pass = encoder.begin_compute_pass(Some("ephekta-shade-rt"));
                 pass.set_pipeline(&pipeline);
                 pass.set_bindings(&ids, &[w, h, quad_count, light_count, samples]);
                 pass.declare_uses(&shade_uses);
+                self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
                 pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
                 // Keep the TLAS alive until submit: leak into history
                 // slot is wrong; instead retain via a thread-local is
@@ -1817,6 +1974,7 @@ impl Frame<'_> {
             && history_size == [w, h]
         {
             let dst = self.acquire("ephekta-temporal", [w, h])?;
+            self.note_pass();
             let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightTemporal)?);
             pass.set_bindings(
@@ -1849,11 +2007,13 @@ impl Frame<'_> {
                 ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
                 ResourceUse::texture(history_vis.texture(), Access::READ | Access::SAMPLED),
             ]);
+            self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             current = dst;
         }
         for iteration in 0..scene.options.denoise_iterations {
             let dst = self.acquire("ephekta-atrous", [w, h])?;
+            self.note_pass();
             let mut pass = encoder.begin_compute_pass(Some("ephekta-atrous"));
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightAtrous)?);
             pass.set_bindings(
@@ -1876,6 +2036,7 @@ impl Frame<'_> {
                 ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
                 ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
             ]);
+            self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             current = dst;
         }
@@ -1996,6 +2157,7 @@ impl Frame<'_> {
         alpha: f32,
         sharpness: f32,
     ) -> Result<()> {
+        self.note_pass();
         let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
         pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Temporal)?);
         pass.set_bindings(
@@ -2024,6 +2186,7 @@ impl Frame<'_> {
             ResourceUse::texture(src, Access::READ | Access::SAMPLED),
             ResourceUse::texture(history, Access::READ | Access::SAMPLED),
         ]);
+        self.note_dispatch(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
         pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
         Ok(())
     }
@@ -2056,6 +2219,7 @@ impl Frame<'_> {
         let out_id = target
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("output"))?;
+        self.note_pass();
         let mut pass = encoder.begin_compute_pass(Some("ephekta-output"));
         pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Output)?);
         let words = [
@@ -2085,6 +2249,7 @@ impl Frame<'_> {
             ResourceUse::texture(target, Access::WRITE),
             ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
         ]);
+        self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
         pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         Ok(())
     }
@@ -2142,6 +2307,7 @@ impl Frame<'_> {
                 .bindless_id(ResourceAccess::Write, 0)
                 .ok_or(Error::MissingBindlessId("planar plane"))?;
             let params_id = Self::buffer_id(&params, ResourceAccess::Read, "planar params")?;
+            self.note_pass();
             let mut pass = encoder.begin_compute_pass(Some("ephekta-planar"));
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Planar)?);
             pass.set_bindings(&[plane_id, working_read_id, params_id], &[]);
@@ -2150,6 +2316,7 @@ impl Frame<'_> {
                 ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
                 ResourceUse::buffer(&params, Access::READ),
             ]);
+            self.note_dispatch(plane.width().div_ceil(16), plane.height().div_ceil(16), 1);
             pass.dispatch_workgroups(plane.width().div_ceil(16), plane.height().div_ceil(16), 1);
         }
         Ok(())
@@ -2179,16 +2346,29 @@ impl Frame<'_> {
                 .map(|(index, _)| index);
             best.map(|index| pool.swap_remove(index).buffer)
         };
-        let buffer = match reused {
-            Some(buffer) => buffer,
-            None => self.fx.device.create_buffer(&BufferDesc {
-                label: Some(label),
-                size: bytes,
-                kind: BufferKind::Scattered,
-                element_stride: Some(stride),
-                flags: BufferFlags::COPY_SRC,
-            })?,
+        let (buffer, created) = match reused {
+            Some(buffer) => (buffer, false),
+            None => (
+                self.fx.device.create_buffer(&BufferDesc {
+                    label: Some(label),
+                    size: bytes,
+                    kind: BufferKind::Scattered,
+                    element_stride: Some(stride),
+                    flags: BufferFlags::COPY_SRC,
+                })?,
+                true,
+            ),
         };
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.scratch_buffers += 1;
+            if created {
+                stats.scratch_buffers_created += 1;
+            } else {
+                stats.scratch_buffers_reused += 1;
+            }
+            stats.scratch_bytes += buffer.size();
+        }
         self.scratch.borrow_mut().push(ScratchBuffer {
             buffer: buffer.clone(),
             stride,
@@ -2276,6 +2456,7 @@ impl Frame<'_> {
         encoder.clear_buffer(&counter, 0, None);
         encoder.clear_buffer(&tile_count, 0, None);
         {
+            self.note_pass();
             let mut pass = encoder.begin_compute_pass(Some("ephekta-geom"));
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomCull)?);
             pass.set_bindings(&[inst_id, vis_id, counter_id], &[count, w, h]);
@@ -2284,6 +2465,7 @@ impl Frame<'_> {
                 ResourceUse::buffer(&visible, Access::WRITE),
                 ResourceUse::buffer(&counter, Access::READ | Access::WRITE),
             ]);
+            self.note_dispatch(groups, 1, 1);
             pass.dispatch_workgroups(groups, 1, 1);
 
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinCount)?);
@@ -2294,6 +2476,7 @@ impl Frame<'_> {
                 ResourceUse::buffer(&counter, Access::READ),
                 ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
             ]);
+            self.note_dispatch(groups, 1, 1);
             pass.dispatch_workgroups(groups, 1, 1);
 
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomScan)?);
@@ -2302,6 +2485,7 @@ impl Frame<'_> {
                 ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
                 ResourceUse::buffer(&tile_start, Access::WRITE),
             ]);
+            self.note_dispatch(1, 1, 1);
             pass.dispatch_workgroups(1, 1, 1);
 
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinFill)?);
@@ -2317,6 +2501,7 @@ impl Frame<'_> {
                 ResourceUse::buffer(&tile_start, Access::READ),
                 ResourceUse::buffer(&tile_list, Access::WRITE),
             ]);
+            self.note_dispatch(groups, 1, 1);
             pass.dispatch_workgroups(groups, 1, 1);
 
             let atlas = batch.atlas.as_ref().unwrap_or_else(|| working.texture());
@@ -2351,6 +2536,7 @@ impl Frame<'_> {
                 ResourceUse::buffer(&tile_list, Access::READ),
                 ResourceUse::texture(atlas, Access::READ | Access::SAMPLED),
             ]);
+            self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
 
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomResolve)?);
@@ -2376,6 +2562,7 @@ impl Frame<'_> {
                 ResourceUse::texture(accum.texture(), Access::READ | Access::SAMPLED),
                 ResourceUse::texture(reveal.texture(), Access::READ | Access::SAMPLED),
             ]);
+            self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
         Ok(())
@@ -2419,6 +2606,7 @@ impl Frame<'_> {
                     size: finished.size,
                     meta: finished.meta,
                     fence: finished.fence,
+                    stats: finished.stats,
                 })
             },
         )
@@ -2455,6 +2643,7 @@ impl Frame<'_> {
         Ok(TargetFrame {
             meta: finished.meta,
             fence: finished.fence,
+            stats: finished.stats,
         })
     }
 
@@ -2522,6 +2711,7 @@ impl Frame<'_> {
             size: finished.size,
             meta: finished.meta,
             fence: finished.fence,
+            stats: finished.stats,
         })
     }
 
@@ -2576,6 +2766,7 @@ impl Frame<'_> {
         Ok(TargetFrame {
             meta: finished.meta,
             fence: finished.fence,
+            stats: finished.stats,
         })
     }
 
@@ -2604,6 +2795,8 @@ impl Frame<'_> {
         desc: PlanarOutputDesc,
         planes: &[Texture],
     ) -> Result<Finished> {
+        let started = Instant::now();
+        let pipelines_before = self.fx.pipelines.created_count();
         let (mut encoder, working, working_read_id, final_size, _retained) = self.encode_ops()?;
         self.encode_planar(
             &mut encoder,
@@ -2615,11 +2808,17 @@ impl Frame<'_> {
         )?;
         let fence = self.fx.queue.submit([encoder.finish()?])?;
         self.release_scratch(fence);
+        // Intermediates return to the pool before the snapshot, so
+        // `pool.live_bytes` is what stays checked out (history and
+        // caller-held outputs), not transient working textures.
+        drop(working);
+        let stats = self.finish_stats(started, pipelines_before);
         Ok(Finished {
             texture: None,
             size: final_size,
             meta: desc.meta.with_hdr(self.desc.hdr),
             fence,
+            stats,
         })
     }
 
@@ -2706,6 +2905,7 @@ impl Frame<'_> {
                 .ok_or(Error::MissingBindlessId("layer plane"))?;
         }
         ids[4] = Self::buffer_id(&params, ResourceAccess::Read, "composite params")?;
+        self.note_pass();
         let mut pass = encoder.begin_compute_pass(Some("ephekta-composite"));
         pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Composite)?);
         pass.set_bindings(&ids, &[]);
@@ -2720,6 +2920,7 @@ impl Frame<'_> {
                 .map(|plane| ResourceUse::texture(plane, Access::READ | Access::SAMPLED)),
         );
         pass.declare_uses(&uses);
+        self.note_dispatch(rect[2].div_ceil(16), rect[3].div_ceil(16), 1);
         pass.dispatch_workgroups(rect[2].div_ceil(16), rect[3].div_ceil(16), 1);
         drop(pass);
         retained.push(params);
@@ -2817,13 +3018,16 @@ impl Frame<'_> {
 
         let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
         {
+            self.note_pass();
             let mut pass = encoder.begin_compute_pass(Some("ephekta-clear"));
             pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Clear)?);
             pass.set_bindings(&[working_id], &[w, h]);
             pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
+            self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         }
 
+        self.stats.borrow_mut().recorded_ops = self.ops.len();
         debug_assert!(
             self.graph
                 .verify_recording_order(self.ops.iter().map(FrameOp::pass)),
@@ -2882,6 +3086,8 @@ impl Frame<'_> {
     }
 
     fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {
+        let started = Instant::now();
+        let pipelines_before = self.fx.pipelines.created_count();
         let (mut encoder, working, working_read_id, final_size, _retained) = self.encode_ops()?;
 
         let meta = self
@@ -2895,33 +3101,43 @@ impl Frame<'_> {
             self.encode_output_to(&mut encoder, &working, working_read_id, target, final_size)?;
             let fence = self.fx.queue.submit([encoder.finish()?])?;
             self.release_scratch(fence);
+            drop(working);
+            let stats = self.finish_stats(started, pipelines_before);
             return Ok(Finished {
                 texture: None,
                 size: final_size,
                 meta,
                 fence,
+                stats,
             });
         }
 
         if matches!(self.desc.output, Output::Linear) {
             let fence = self.fx.queue.submit([encoder.finish()?])?;
             self.release_scratch(fence);
+            // The working texture becomes the pooled output, so it
+            // correctly stays in `pool.live_bytes`.
+            let stats = self.finish_stats(started, pipelines_before);
             return Ok(Finished {
                 texture: Some(working),
                 size: final_size,
                 meta,
                 fence,
+                stats,
             });
         }
 
         let out = self.encode_output(&mut encoder, &working, working_read_id, final_size)?;
         let fence = self.fx.queue.submit([encoder.finish()?])?;
         self.release_scratch(fence);
+        drop(working);
+        let stats = self.finish_stats(started, pipelines_before);
         Ok(Finished {
             texture: Some(out),
             size: final_size,
             meta,
             fence,
+            stats,
         })
     }
 
@@ -2950,6 +3166,7 @@ struct Finished {
     size: [u32; 2],
     meta: ColorMeta,
     fence: SubmissionIndex,
+    stats: FrameStats,
 }
 
 /// Reject output targets the output pass cannot write correctly.
@@ -3061,6 +3278,7 @@ fn validate_planar_planes(format: VideoFormat, planes: &[Texture], size: [u32; 2
 pub struct TargetFrame {
     meta: ColorMeta,
     fence: SubmissionIndex,
+    stats: FrameStats,
 }
 
 impl TargetFrame {
@@ -3084,6 +3302,12 @@ impl TargetFrame {
     #[must_use]
     pub const fn fence(&self) -> SubmissionIndex {
         self.fence
+    }
+
+    /// Encoding statistics for this frame (see [`FrameStats`]).
+    #[must_use]
+    pub const fn stats(&self) -> FrameStats {
+        self.stats
     }
 
     /// Whether this frame's GPU work has completed. Never blocks.
@@ -3123,6 +3347,7 @@ pub struct PlanarOutputFrame {
     size: [u32; 2],
     meta: ColorMeta,
     fence: SubmissionIndex,
+    stats: FrameStats,
 }
 
 impl PlanarOutputFrame {
@@ -3164,6 +3389,12 @@ impl PlanarOutputFrame {
     #[must_use]
     pub const fn fence(&self) -> SubmissionIndex {
         self.fence
+    }
+
+    /// Encoding statistics for this frame (see [`FrameStats`]).
+    #[must_use]
+    pub const fn stats(&self) -> FrameStats {
+        self.stats
     }
 
     /// Whether this frame's GPU work has completed. Never blocks.
@@ -3277,6 +3508,7 @@ pub struct OutputFrame {
     size: [u32; 2],
     meta: ColorMeta,
     fence: SubmissionIndex,
+    stats: FrameStats,
 }
 
 impl OutputFrame {
@@ -3292,6 +3524,12 @@ impl OutputFrame {
     #[must_use]
     pub const fn fence(&self) -> SubmissionIndex {
         self.fence
+    }
+
+    /// Encoding statistics for this frame (see [`FrameStats`]).
+    #[must_use]
+    pub const fn stats(&self) -> FrameStats {
+        self.stats
     }
 
     /// Whether this frame's GPU work has completed. Never blocks.

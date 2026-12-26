@@ -99,11 +99,13 @@ finishes, when streams must stay independent.
 ## Testing
 
 GPU tests (`tests/gpu.rs`, `tests/lighting.rs`, `tests/phase6.rs`,
-`tests/post.rs`, `tests/history_reset.rs`) skip when no adapter is
+`tests/post.rs`, `tests/history_reset.rs`, `tests/frame_stats.rs`)
+skip when no adapter is
 available; CI sets `EPHEKTA_REQUIRE_GPU=1` on Windows/macOS and in
 the lavapipe job so a missing adapter fails there. The lavapipe job
 runs only `--test gpu`, so on Linux `tests/gpu.rs` also includes the
-post, lighting, phase 6, and history-reset test files as modules;
+post, lighting, phase 6, history-reset, and frame-stats test files
+as modules;
 that is what makes those tests run on lavapipe at all. One
 exception: on the Apple Paravirtual device (hosted macOS CI) the GPU tests always skip, even with
 `EPHEKTA_REQUIRE_GPU=1`. Shader texture accesses do not land reliably
@@ -126,21 +128,44 @@ unverified until run against a real producer on real hardware.
 
 ## Performance
 
+Every finished frame reports `FrameStats` (`stats()` on
+`OutputFrame` / `TargetFrame` / `PlanarOutputFrame`): recorded ops,
+passes, dispatches, workgroups, pooled textures/bytes acquired,
+scratch buffers created vs reused, pipelines compiled during the
+finish, a texture-pool snapshot, and CPU encode+submit time. The
+counts are structural, so CI can assert on them to catch
+pass/allocation regressions on any adapter.
+
 Per-frame scratch buffers (layer/post params, geometry, lighting) are
 pooled in `Ephekta` and reused across frames once the submission that
 last used them has completed (`Ephekta::scratch_pool_stats` reports
 the retained count/bytes), instead of being created and destroyed
 every frame.
 
+Intermediate textures are pooled under a byte budget
+(`DEFAULT_POOL_BUDGET`, or `Ephekta::with_pool_budget`;
+`Ephekta::texture_pool_stats` reports live/pooled/budget bytes).
+When a checkout needs room, retained textures are evicted
+oldest-first; the pool never waits and never exceeds the budget.
+Only when checked-out bytes alone leave no room does `finish*`
+fail with a "texture pool exhausted" error and the frame is not submitted —
+holding many output frames while finishing more is how that is
+hit, and dropping outputs or raising the budget is the remedy.
+
 Frame time is measured with the `perf_4k` example (3840x2160, layers
 + bloom + grade + TAA by default):
 
 ```sh
-cargo run --release --example perf_4k -- [width height frames layers]
+cargo run --release --example perf_4k -- [width height frames layers scenario]
 ```
 
-It prints wall ms/frame (3 frames in flight), CPU encode+submit
-ms/frame, and ngpu GPU-busy ms/frame where available (Metal only
-today; `n/a` elsewhere, never estimated). Software adapters
-(lavapipe/WARP) run on CPU, so their numbers do not represent real
-GPU performance; the adapter name is printed with the results.
+Scenarios: `composite` (default: layers + bloom + grade + TAA),
+`layers` (layers only), `effects` (layers + bloom + grade, no
+TAA), and `lighting` (lit quads with SVGF, `layers` = quad count).
+It prints wall ms/frame (3 frames in flight), the CPU
+encode+submit distribution (mean/min/median/p95/max), the last
+frame's `FrameStats`, and ngpu GPU-busy ms/frame where available
+(Metal only today; `n/a` elsewhere, never estimated). Software
+adapters (lavapipe/WARP) run on CPU, so their numbers do not
+represent real GPU performance; the adapter name is printed with
+the results.
