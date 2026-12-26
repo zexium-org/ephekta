@@ -1430,11 +1430,14 @@ fn planar_roundtrip_preserves_codes() {
     let Some((device, queue)) = gpu() else { return };
     let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // NV12 gradient luma, constant chroma: in through composite,
-    // back out through planar encode with the same metadata.
-    let y_plane: Vec<u8> = (0..64u8).map(|i| 16 + i * 3).collect();
+    // back out through planar encode with the same metadata. The
+    // codes stay inside the RGB gamut (Y 64..=190, Cb/Cr 110/145):
+    // out-of-gamut codes cannot round-trip, because the working
+    // space clamps negative components before re-encode.
+    let y_plane: Vec<u8> = (0..64u8).map(|i| 64 + i * 2).collect();
     let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 8, 8).expect("video");
     video
-        .upload(&queue, &[&y_plane, &[90u8, 160].repeat(16)])
+        .upload(&queue, &[&y_plane, &[110u8, 145].repeat(16)])
         .expect("upload");
     let mut frame = fx
         .begin(FrameDesc::new([8, 8]).with_tone_map(ToneMap::None))
@@ -1460,7 +1463,7 @@ fn planar_roundtrip_preserves_codes() {
             .as_chunks::<2>()
             .0
             .iter()
-            .all(|uv| uv[0].abs_diff(90) <= 2 && uv[1].abs_diff(160) <= 2),
+            .all(|uv| uv[0].abs_diff(110) <= 2 && uv[1].abs_diff(145) <= 2),
         "{:?}",
         planes[1]
     );
@@ -1487,7 +1490,7 @@ fn planar_roundtrip_preserves_codes() {
         .expect("readback");
     for (i, px) in pixels.iter().enumerate() {
         let expected = reference::yuv_to_working(
-            [f32::from(y_plane[i]) / 255.0, 90.0 / 255.0, 160.0 / 255.0],
+            [f32::from(y_plane[i]) / 255.0, 110.0 / 255.0, 145.0 / 255.0],
             ColorMeta::bt709_limited(),
             8,
             WorkingSpace::Linear709,
