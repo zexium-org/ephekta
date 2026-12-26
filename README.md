@@ -24,10 +24,13 @@ depth of field / motion blur, TAA + spatial upscale.
 ## Testing
 
 GPU tests (`tests/gpu.rs`, `tests/lighting.rs`, `tests/phase6.rs`,
-`tests/post.rs`) skip when no adapter is available; CI sets
-`EPHEKTA_REQUIRE_GPU=1` on Windows/macOS and in the lavapipe job so a
-missing adapter fails there. One exception: on the Apple Paravirtual
-device (hosted macOS CI) the GPU tests always skip, even with
+`tests/post.rs`, `tests/history_reset.rs`) skip when no adapter is
+available; CI sets `EPHEKTA_REQUIRE_GPU=1` on Windows/macOS and in
+the lavapipe job so a missing adapter fails there. The lavapipe job
+runs only `--test gpu`, so on Linux `tests/gpu.rs` also includes the
+post, lighting, phase 6, and history-reset test files as modules;
+that is what makes those tests run on lavapipe at all. One
+exception: on the Apple Paravirtual device (hosted macOS CI) the GPU tests always skip, even with
 `EPHEKTA_REQUIRE_GPU=1`. Shader texture accesses do not land reliably
 on that device — a raw-Metal control with no ngpu code failed 32/32
 while CPU upload + blit readback and buffer-writing kernels passed
