@@ -47,12 +47,9 @@ use ephekta::{
 };
 
 fn linear_desc(size: [u32; 2]) -> FrameDesc {
-    FrameDesc {
-        size,
-        working: WorkingSpace::Linear709,
-        output: Output::Linear,
-        tone_map: ToneMap::None,
-    }
+    FrameDesc::new(size)
+        .with_output(Output::Linear)
+        .with_tone_map(ToneMap::None)
 }
 
 fn assert_close(actual: [f32; 4], expected: [f32; 3], tol: f32) {
@@ -367,13 +364,11 @@ fn layer_placement_actual_size_crop_anchor() {
     assert_eq!(pixels[7 * 8 + 7], [0.0, 0.0, 0.0, 0.0]);
     // Center 2x2 crop at 2x scale, anchor at crop center on (4, 4):
     // covers frame x/y in 2..6.
-    let placed = Transform {
-        translate: [4.0, 4.0],
-        scale: [2.0, 2.0],
-        rotation: 0.0,
-        anchor: [1.0, 1.0],
-        crop: Some(CropRect::new([1.0, 1.0], [2.0, 2.0])),
-    };
+    let placed = Transform::identity()
+        .with_translate([4.0, 4.0])
+        .with_scale([2.0, 2.0])
+        .with_anchor([1.0, 1.0])
+        .with_crop(CropRect::new([1.0, 1.0], [2.0, 2.0]));
     let pixels = render(&mut fx, placed);
     assert!(pixels[2 * 8 + 2][3] > 0.9, "{:?}", pixels[2 * 8 + 2]);
     assert!(pixels[5 * 8 + 5][3] > 0.9, "{:?}", pixels[5 * 8 + 5]);
@@ -441,11 +436,9 @@ fn layer_negative_scale_flips() {
         .layer(
             LayerSource::Rgba(&texture),
             ColorMeta::linear709(),
-            Transform {
-                translate: [4.0, 0.0],
-                scale: [-1.0, 1.0],
-                ..Transform::identity()
-            },
+            Transform::identity()
+                .with_translate([4.0, 0.0])
+                .with_scale([-1.0, 1.0]),
             Blend::Normal,
             1.0,
         )
@@ -786,13 +779,11 @@ fn ray_query_shadow() {
         intensity: 1.0,
         radius: 0.0,
     };
-    let options = LightingOptions {
-        shadow_mode: ShadowMode::RayQuery,
-        shadow_samples: 1,
-        denoise_iterations: 0,
-        temporal_alpha: 1.0,
-        ..LightingOptions::default()
-    };
+    let options = LightingOptions::new()
+        .with_shadow_mode(ShadowMode::RayQuery)
+        .with_shadow_samples(1)
+        .with_denoise_iterations(0)
+        .with_temporal_alpha(1.0);
     let mut frame = fx.begin(linear_desc([64, 64])).expect("begin");
     frame
         .lighting(&[floor, blocker], &[sun], options)
@@ -1082,13 +1073,9 @@ fn rotated_layer_matches_reference() {
         px[3] = 1.0;
     }
     let texture = pattern_texture(&device, &queue, src_size, &src);
-    let transform = Transform {
-        translate: [4.0, 0.0],
-        scale: [1.0, 1.0],
-        rotation: std::f32::consts::FRAC_PI_2,
-        anchor: [0.0, 0.0],
-        crop: None,
-    };
+    let transform = Transform::identity()
+        .with_translate([4.0, 0.0])
+        .with_rotation(std::f32::consts::FRAC_PI_2);
     let mut frame = fx.begin(linear_desc([4, 8])).expect("begin");
     frame
         .layer(
@@ -1197,13 +1184,11 @@ fn crop_anchor_negative_scale_matches_reference() {
     }
     let texture = pattern_texture(&device, &queue, src_size, &src);
     let crop = CropRect::new([2.0, 1.0], [4.0, 3.0]);
-    let transform = Transform {
-        translate: [8.0, 6.0],
-        scale: [-2.0, 2.0],
-        rotation: 0.0,
-        anchor: [2.0, 1.5],
-        crop: Some(crop),
-    };
+    let transform = Transform::identity()
+        .with_translate([8.0, 6.0])
+        .with_scale([-2.0, 2.0])
+        .with_anchor([2.0, 1.5])
+        .with_crop(crop);
     let frame_size = [16, 12];
     let mut frame = fx.begin(linear_desc(frame_size)).expect("begin");
     frame

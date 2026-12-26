@@ -21,10 +21,7 @@ use ephekta::ngpu::api::{
     Instance, RequestAdapterOptions, RuntimeDescriptor, TextureDataLayout, TextureDesc,
     TextureFlags, TextureFormat, TextureKind,
 };
-use ephekta::{
-    Blend, ColorMeta, Effect, Ephekta, FrameDesc, LayerSource, Output, TaaOptions, ToneMap,
-    Transform, WorkingSpace,
-};
+use ephekta::{Blend, ColorMeta, Effect, Ephekta, FrameDesc, LayerSource, TaaOptions, Transform};
 
 fn arg(index: usize, default: u32) -> u32 {
     std::env::args()
@@ -78,12 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let desc = FrameDesc {
-        size,
-        working: WorkingSpace::Linear709,
-        output: Output::SdrSrgb,
-        tone_map: ToneMap::Auto,
-    };
+    let desc = FrameDesc::new(size);
     let run_frame =
         |fx: &mut Ephekta| -> Result<(Duration, ephekta::OutputFrame), Box<dyn std::error::Error>> {
             let mut frame = fx.begin(desc)?;

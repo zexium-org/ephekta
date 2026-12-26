@@ -5,15 +5,12 @@
 mod common;
 
 use common::gpu;
-use ephekta::{Effect, Ephekta, FrameDesc, Output, ToneMap, WorkingSpace};
+use ephekta::{Effect, Ephekta, FrameDesc, Output, ToneMap};
 
 fn desc(size: [u32; 2]) -> FrameDesc {
-    FrameDesc {
-        size,
-        working: WorkingSpace::Linear709,
-        output: Output::Linear,
-        tone_map: ToneMap::None,
-    }
+    FrameDesc::new(size)
+        .with_output(Output::Linear)
+        .with_tone_map(ToneMap::None)
 }
 
 /// Render an empty (black) frame with one effect; also used as a smoke

@@ -5,19 +5,16 @@
 
 use std::time::Duration;
 
-use ephekta::{Effect, Ephekta, FrameDesc, Output, ToneMap, WorkingSpace};
+use ephekta::{Effect, Ephekta, FrameDesc, Output, ToneMap};
 
 mod common;
 
 use common::gpu;
 
 fn desc() -> FrameDesc {
-    FrameDesc {
-        size: [64, 64],
-        working: WorkingSpace::Linear709,
-        output: Output::Linear,
-        tone_map: ToneMap::None,
-    }
+    FrameDesc::new([64, 64])
+        .with_output(Output::Linear)
+        .with_tone_map(ToneMap::None)
 }
 
 fn grade_frame(fx: &mut Ephekta, saturation: f32) -> ephekta::OutputFrame {

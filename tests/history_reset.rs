@@ -7,16 +7,13 @@ mod common;
 
 use ephekta::{
     Blend, ColorMeta, Ephekta, FrameDesc, LayerSource, Light, LightingOptions, LitQuad, Output,
-    PlanarVideoFrame, TaaOptions, ToneMap, Transform, VideoFormat, WorkingSpace,
+    PlanarVideoFrame, TaaOptions, ToneMap, Transform, VideoFormat,
 };
 
 fn desc() -> FrameDesc {
-    FrameDesc {
-        size: [64, 64],
-        working: WorkingSpace::Linear709,
-        output: Output::Linear,
-        tone_map: ToneMap::None,
-    }
+    FrameDesc::new([64, 64])
+        .with_output(Output::Linear)
+        .with_tone_map(ToneMap::None)
 }
 
 /// NV12 frame, left half `left` luma and right half `right` luma,
@@ -45,11 +42,7 @@ fn render_taa(fx: &mut Ephekta, video: &PlanarVideoFrame) -> Vec<[f32; 4]> {
             1.0,
         )
         .expect("layer");
-    frame
-        .taa(TaaOptions {
-            current_weight: 0.15,
-        })
-        .expect("taa");
+    frame.taa(TaaOptions::new(0.15)).expect("taa");
     let out = frame.finish().expect("finish");
     out.read_pixels(fx).expect("readback")
 }
@@ -100,15 +93,13 @@ fn render_lit(fx: &mut Ephekta, albedo: [f32; 3]) -> Vec<[f32; 4]> {
         intensity: 1.0,
         radius: 0.0,
     }];
-    let options = LightingOptions {
-        shadow_samples: 1,
-        ambient: [0.0; 3],
-        environment: [0.0; 3],
-        denoise_iterations: 0,
-        temporal_alpha: 0.2,
-        gi_strength: 0.0,
-        ..LightingOptions::default()
-    };
+    let options = LightingOptions::new()
+        .with_shadow_samples(1)
+        .with_ambient([0.0; 3])
+        .with_environment([0.0; 3])
+        .with_denoise_iterations(0)
+        .with_temporal_alpha(0.2)
+        .with_gi_strength(0.0);
     let mut frame = fx.begin(desc()).expect("begin");
     frame.lighting(&quads, &lights, options).expect("lighting");
     let out = frame.finish().expect("finish");

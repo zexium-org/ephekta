@@ -4,6 +4,7 @@
 //! be added as the pass count grows.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Pass {
     Clear,
     Composite,

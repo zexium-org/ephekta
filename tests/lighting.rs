@@ -7,15 +7,12 @@
 mod common;
 
 use common::gpu;
-use ephekta::{Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, ToneMap, WorkingSpace};
+use ephekta::{Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, ToneMap};
 
 fn desc() -> FrameDesc {
-    FrameDesc {
-        size: [64, 64],
-        working: WorkingSpace::Linear709,
-        output: Output::Linear,
-        tone_map: ToneMap::None,
-    }
+    FrameDesc::new([64, 64])
+        .with_output(Output::Linear)
+        .with_tone_map(ToneMap::None)
 }
 
 fn render(
@@ -58,12 +55,10 @@ fn occluder_casts_shadow() {
     let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
     let floor = LitQuad::new([32.0, 32.0, 10.0], [30.0, 30.0], [1.0; 3]);
     let blocker = LitQuad::new([32.0, 32.0, 0.0], [10.0, 10.0], [0.0; 3]);
-    let options = LightingOptions {
-        shadow_samples: 1,
-        denoise_iterations: 0,
-        temporal_alpha: 1.0,
-        ..LightingOptions::default()
-    };
+    let options = LightingOptions::new()
+        .with_shadow_samples(1)
+        .with_denoise_iterations(0)
+        .with_temporal_alpha(1.0);
     // Beside the blocker the floor is lit; the blocker itself is black.
     let px = render(&mut fx, &[floor, blocker], &[sun()], options);
     assert!(px[8 * 64 + 8][0] > 0.5, "lit floor {:?}", px[8 * 64 + 8]);
