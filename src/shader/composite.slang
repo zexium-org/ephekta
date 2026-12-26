@@ -8,11 +8,14 @@ import ngpu_std;
 // blend: 0=normal 1=add 2=screen 3=multiply 4=overlay 5=lighten 6=darken
 //        7=alpha mask 8=luma mask
 // Layer parameters arrive in a params buffer, not push-constant user
-// words: 24 words exceed ngpu's 8-word user slot limit.
+// words: 26 words exceed ngpu's 8-word user slot limit.
 // params: [width, height, src_width, src_height, mode, matrix, range,
 //          transfer, primaries, working, blend, opacity bits, tx bits,
 //          ty bits, sx bits, sy bits, rotation bits, anchor x/y bits,
-//          crop origin x/y bits, crop size x/y bits, chroma siting]
+//          crop origin x/y bits, crop size x/y bits, chroma siting,
+//          dispatch origin x, dispatch origin y]
+// The dispatch covers only the transformed crop rectangle's AABB;
+// the origin offsets thread ids back to frame pixels.
 // chroma siting: H.273 chroma_sample_loc_type 0=left 1=center
 //        2=top-left 3=top 4=bottom-left 5=bottom (4:2:0 modes)
 // Placement is in actual pixels: the (cropped) source at scale 1
@@ -143,10 +146,11 @@ void cs_main(DirectSpatial<float4> dst,
     float2 crop_origin = float2(asfloat(params[19]), asfloat(params[20]));
     float2 crop_size = float2(asfloat(params[21]), asfloat(params[22]));
     uint siting = params[23];
-    if (id.x >= width || id.y >= height) { return; }
+    uint2 pix = id.xy + uint2(params[24], params[25]);
+    if (pix.x >= width || pix.y >= height) { return; }
     // Inverse transform: destination pixel center to cropped-layer
     // space (actual pixels, not normalized to the frame).
-    float2 p = float2(float(id.x) + 0.5, float(id.y) + 0.5) - float2(tx, ty);
+    float2 p = float2(float(pix.x) + 0.5, float(pix.y) + 0.5) - float2(tx, ty);
     float c = cos(-rotation);
     float s = sin(-rotation);
     p = anchor + float2(c * p.x - s * p.y, s * p.x + c * p.y) / float2(sx, sy);
@@ -194,15 +198,15 @@ void cs_main(DirectSpatial<float4> dst,
         src = float4(yuv_to_working(yuv, matrix, range, transfer, primaries, working, bits), 1.0);
     }
 
-    float4 d = dst[id.xy];
+    float4 d = dst[pix];
     float a = clamp(src.a * opacity, 0.0, 1.0);
     if (blend == 7u) {
-        dst[id.xy] = float4(d.rgb, d.a * a);
+        dst[pix] = float4(d.rgb, d.a * a);
         return;
     }
     if (blend == 8u) {
         float luma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
-        dst[id.xy] = float4(d.rgb, d.a * clamp(luma * opacity, 0.0, 1.0));
+        dst[pix] = float4(d.rgb, d.a * clamp(luma * opacity, 0.0, 1.0));
         return;
     }
     float3 blended = float3(
@@ -211,5 +215,5 @@ void cs_main(DirectSpatial<float4> dst,
         blend_channel(d.b, src.b, blend));
     float3 rgb = blended * a + d.rgb * (1.0 - a);
     float alpha = a + d.a * (1.0 - a);
-    dst[id.xy] = float4(rgb, alpha);
+    dst[pix] = float4(rgb, alpha);
 }

@@ -88,6 +88,13 @@ use ngpu::api::{
 /// Default intermediate texture pool budget: sixteen 4K `Rgba16Float` frames.
 pub const DEFAULT_POOL_BUDGET: u64 = 1 << 30;
 
+/// A pooled intermediate texture under shared ownership. Temporal
+/// history retains the very texture a frame returns as its working
+/// image (ping-pong by ownership, no history copy pass); the frame
+/// copy-on-writes before any later in-place operation would mutate
+/// the retained history. See `Frame::ensure_unique_working`.
+type SharedTexture = Arc<PooledTexture>;
+
 /// All failures are reported here; the crate does not panic.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -540,9 +547,9 @@ pub struct Ephekta {
     pool: TexturePool,
     pipelines: PipelineCache,
     /// SVGF history: (shaded, visibility, size) of the previous frame.
-    history: RefCell<Option<(PooledTexture, PooledTexture, [u32; 2])>>,
+    history: RefCell<Option<(SharedTexture, SharedTexture, [u32; 2])>>,
     /// TAA history: (resolved, size) of the previous frame.
-    taa_history: RefCell<Option<(PooledTexture, [u32; 2])>>,
+    taa_history: RefCell<Option<(SharedTexture, [u32; 2])>>,
     /// Reusable per-frame scratch buffers (params, geometry, lighting).
     /// An entry is handed out again only after the submission that last
     /// used it has completed, so a host `write_buffer` into it can never
@@ -1103,6 +1110,62 @@ const fn chroma_siting_code(siting: ChromaSiting) -> u32 {
     }
 }
 
+/// Destination pixel rectangle a layer can touch: the axis-aligned
+/// bounding box of the transformed crop rectangle, clamped to the
+/// frame, as `[x, y, width, height]`. `None` when the layer is
+/// fully off-frame (the composite shader would early-return for
+/// every pixel, so the dispatch is skipped entirely). The box is
+/// padded by one pixel on each side; pixels outside the crop quad
+/// still early-return in the shader, so padding is harmless and
+/// the result is pixel-identical to a full-frame dispatch.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::indexing_slicing
+)]
+fn layer_dispatch_rect(
+    transform: Transform,
+    crop_size: [f32; 2],
+    frame_size: [u32; 2],
+) -> Option<[u32; 4]> {
+    // Forward transform (inverse of the shader's): cropped-layer
+    // point -> destination pixels. Computed in f64 so extreme (but
+    // finite) transforms clamp instead of overflowing.
+    let (sin, cos) = f64::from(transform.rotation).sin_cos();
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for corner in [
+        [0.0, 0.0],
+        [f64::from(crop_size[0]), 0.0],
+        [0.0, f64::from(crop_size[1])],
+        [f64::from(crop_size[0]), f64::from(crop_size[1])],
+    ] {
+        let local = [
+            (corner[0] - f64::from(transform.anchor[0])) * f64::from(transform.scale[0]),
+            (corner[1] - f64::from(transform.anchor[1])) * f64::from(transform.scale[1]),
+        ];
+        let dst = [
+            f64::from(transform.translate[0]) + cos.mul_add(local[0], -sin * local[1]),
+            f64::from(transform.translate[1]) + sin.mul_add(local[0], cos * local[1]),
+        ];
+        for axis in 0..2 {
+            min[axis] = min[axis].min(dst[axis]);
+            max[axis] = max[axis].max(dst[axis]);
+        }
+    }
+    let mut rect = [0u32; 4];
+    for axis in 0..2 {
+        let lo = (min[axis].floor() - 1.0).clamp(0.0, f64::from(frame_size[axis]));
+        let hi = (max[axis].ceil() + 1.0).clamp(0.0, f64::from(frame_size[axis]));
+        if hi <= lo {
+            return None;
+        }
+        rect[axis] = lo as u32;
+        rect[axis + 2] = (hi - lo) as u32;
+    }
+    Some(rect)
+}
+
 impl Frame<'_> {
     #[expect(clippy::cast_precision_loss)]
     /// Composite one layer over the layers below it.
@@ -1293,8 +1356,8 @@ impl Frame<'_> {
         Ok(())
     }
 
-    fn acquire(&self, label: &'static str, size: [u32; 2]) -> Result<PooledTexture> {
-        Ok(self.fx.pool.acquire(&TextureDesc {
+    fn acquire(&self, label: &'static str, size: [u32; 2]) -> Result<SharedTexture> {
+        Ok(Arc::new(self.fx.pool.acquire(&TextureDesc {
             label: Some(label),
             width: size[0].max(1),
             height: size[1].max(1),
@@ -1302,14 +1365,14 @@ impl Frame<'_> {
             kind: TextureKind::DirectInterpolated,
             flags: TextureFlags::COPY_SRC,
             mip_levels: 1,
-        })?)
+        })?))
     }
 
     #[expect(clippy::too_many_arguments)]
     fn encode_post_pass(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        dst: &PooledTexture,
+        dst: &SharedTexture,
         dst_size: [u32; 2],
         src: &Texture,
         aux: &Texture,
@@ -1382,6 +1445,14 @@ impl Frame<'_> {
         Ok(())
     }
 
+    // Consecutive pointwise effects (Grade/Curves/Hsl/Lut3d) are
+    // deliberately not fused into one dispatch: each pass rounds
+    // through an Rgba16Float intermediate, and a fused pass keeping
+    // f32 registers between steps would change pixel values (not
+    // semantics-preserving), while emulating the half rounding and
+    // arbitrary op sequences (including multiple LUT buffers) in
+    // one shader is complexity without a measured need. Revisit
+    // only with 4K measurements showing pointwise passes dominate.
     #[expect(
         clippy::too_many_lines,
         clippy::cast_precision_loss,
@@ -1390,9 +1461,9 @@ impl Frame<'_> {
     fn apply_effect(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: PooledTexture,
+        working: SharedTexture,
         effect: &Effect,
-    ) -> Result<PooledTexture> {
+    ) -> Result<SharedTexture> {
         let size = [working.texture().width(), working.texture().height()];
         let mut simple =
             |mode: u32, params: &[[f32; 4]], aux: Option<&Texture>, lut: &[[f32; 3]]| {
@@ -1516,7 +1587,7 @@ impl Frame<'_> {
                 levels,
             } => {
                 let extract = simple(10, &[[*threshold, *knee, 0.0, 0.0]], None, &[])?;
-                let mut chain: Vec<(PooledTexture, [u32; 2])> = vec![(extract, size)];
+                let mut chain: Vec<(SharedTexture, [u32; 2])> = vec![(extract, size)];
                 let mut cur_size = size;
                 for _ in 0..*levels {
                     let next = [cur_size[0].div_ceil(2), cur_size[1].div_ceil(2)];
@@ -1621,9 +1692,9 @@ impl Frame<'_> {
     fn encode_lighting(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: PooledTexture,
+        working: SharedTexture,
         scene: &lighting::LightingScene,
-    ) -> Result<PooledTexture> {
+    ) -> Result<SharedTexture> {
         let [w, h] = [working.texture().width(), working.texture().height()];
         if scene.quads.is_empty() {
             return Ok(working);
@@ -1808,43 +1879,16 @@ impl Frame<'_> {
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             current = dst;
         }
-        // Retain for next frame's temporal accumulation; return a
-        // copy so the pooled history textures stay checked out.
-        let out = self.acquire("ephekta-lit", [w, h])?;
-        {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-lit-copy"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightTemporal)?);
-            pass.set_bindings(
-                &[
-                    out.texture()
-                        .bindless_id(ResourceAccess::Write, 0)
-                        .ok_or(Error::MissingBindlessId("lit"))?,
-                    current
-                        .texture()
-                        .bindless_id(ResourceAccess::Read, 0)
-                        .ok_or(Error::MissingBindlessId("shaded"))?,
-                    current
-                        .texture()
-                        .bindless_id(ResourceAccess::Read, 0)
-                        .ok_or(Error::MissingBindlessId("shaded"))?,
-                    vis.texture()
-                        .bindless_id(ResourceAccess::Read, 0)
-                        .ok_or(Error::MissingBindlessId("visibility"))?,
-                    vis.texture()
-                        .bindless_id(ResourceAccess::Read, 0)
-                        .ok_or(Error::MissingBindlessId("visibility"))?,
-                ],
-                &[w, h, 1.0f32.to_bits()],
-            );
-            pass.declare_uses(&[
-                ResourceUse::texture(out.texture(), Access::WRITE),
-                ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
-            ]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        *self.fx.history.borrow_mut() = Some((current, vis, [w, h]));
-        Ok(out)
+        // Retain the denoised texture itself (and this frame's
+        // visibility) as next frame's history under shared
+        // ownership, and return the same texture as the working
+        // image: no copy pass. A later in-place operation in this
+        // frame copy-on-writes first (`ensure_unique_working`), so
+        // the retained history is never mutated. Next frame's
+        // temporal pass reads this texture while writing its own
+        // accumulation target, ping-ponging through the pool.
+        *self.fx.history.borrow_mut() = Some((Arc::clone(&current), Arc::clone(&vis), [w, h]));
+        Ok(current)
     }
 
     fn build_tlas(
@@ -1944,7 +1988,7 @@ impl Frame<'_> {
     fn encode_temporal(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        dst: &PooledTexture,
+        dst: &SharedTexture,
         dst_size: [u32; 2],
         src: &Texture,
         history: &Texture,
@@ -1987,10 +2031,10 @@ impl Frame<'_> {
     fn encode_output(
         &mut self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: &PooledTexture,
+        working: &SharedTexture,
         working_read_id: ngpu::api::BindlessId,
         size: [u32; 2],
-    ) -> Result<PooledTexture> {
+    ) -> Result<SharedTexture> {
         let out = self.acquire("ephekta-output", size)?;
         self.encode_output_to(encoder, working, working_read_id, out.texture(), size)?;
         Ok(out)
@@ -2002,7 +2046,7 @@ impl Frame<'_> {
     fn encode_output_to(
         &mut self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: &PooledTexture,
+        working: &SharedTexture,
         working_read_id: ngpu::api::BindlessId,
         target: &Texture,
         size: [u32; 2],
@@ -2049,7 +2093,7 @@ impl Frame<'_> {
     fn encode_planar(
         &mut self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: &PooledTexture,
+        working: &SharedTexture,
         working_read_id: ngpu::api::BindlessId,
         desc: PlanarOutputDesc,
         planes: &[Texture],
@@ -2189,7 +2233,7 @@ impl Frame<'_> {
     fn encode_geometry(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: &PooledTexture,
+        working: &SharedTexture,
         batch: &geometry::InstanceBatch,
     ) -> Result<()> {
         let [w, h] = [working.texture().width(), working.texture().height()];
@@ -2585,7 +2629,7 @@ impl Frame<'_> {
     fn encode_layer(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        working: &PooledTexture,
+        working: &SharedTexture,
         layer: &LayerRecord,
         retained: &mut Vec<ngpu::api::Buffer>,
     ) -> Result<()> {
@@ -2594,7 +2638,19 @@ impl Frame<'_> {
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
-        // Layer parameters (24 words) exceed ngpu's 8 push-constant
+        // Dispatch only over the transformed crop rectangle's
+        // AABB (clamped to the frame); a fully off-frame layer
+        // encodes no pass at all.
+        let crop_size = layer
+            .transform
+            .crop
+            .map_or([layer.src_size[0] as f32, layer.src_size[1] as f32], |c| {
+                c.size
+            });
+        let Some(rect) = layer_dispatch_rect(layer.transform, crop_size, [w, h]) else {
+            return Ok(());
+        };
+        // Layer parameters (26 words) exceed ngpu's 8 push-constant
         // user slots, so each layer gets a params buffer (same
         // pattern as the post pass).
         let t = layer.transform;
@@ -2633,6 +2689,8 @@ impl Frame<'_> {
             crop.size[0].to_bits(),
             crop.size[1].to_bits(),
             chroma_siting_code(layer.meta.chroma_siting),
+            rect[0],
+            rect[1],
         ];
         let params =
             self.storage_buffer("ephekta-composite-params", (words.len() * 4) as u64, 4)?;
@@ -2662,7 +2720,7 @@ impl Frame<'_> {
                 .map(|plane| ResourceUse::texture(plane, Access::READ | Access::SAMPLED)),
         );
         pass.declare_uses(&uses);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        pass.dispatch_workgroups(rect[2].div_ceil(16), rect[3].div_ceil(16), 1);
         drop(pass);
         retained.push(params);
         Ok(())
@@ -2673,9 +2731,9 @@ impl Frame<'_> {
     fn encode_taa(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
-        mut working: PooledTexture,
+        mut working: SharedTexture,
         options: TaaOptions,
-    ) -> Result<PooledTexture> {
+    ) -> Result<SharedTexture> {
         let size = [working.texture().width(), working.texture().height()];
         let history = match self.fx.taa_history.borrow_mut().take() {
             Some((texture, history_size)) if history_size == size => Some(texture),
@@ -2695,21 +2753,45 @@ impl Frame<'_> {
             )?;
             working = resolved;
         }
-        // Retain a copy as next frame's history (post mode 12
-        // with scale 0 is an exact copy).
-        let copy = self.acquire("ephekta-taa-history", size)?;
-        self.encode_post_pass(
-            encoder,
-            &copy,
-            size,
-            working.texture(),
-            working.texture(),
-            &[[0.0; 4]],
-            &[],
-            12,
-        )?;
-        *self.fx.taa_history.borrow_mut() = Some((copy, size));
+        // Retain the resolved texture itself as next frame's
+        // history (shared ownership, no copy pass). A later
+        // in-place operation in this frame copy-on-writes first
+        // (`ensure_unique_working`), so the retained history is
+        // never mutated.
+        *self.fx.taa_history.borrow_mut() = Some((Arc::clone(&working), size));
         Ok(working)
+    }
+
+    /// Copy-on-write barrier before an in-place operation (layer
+    /// composite, geometry resolve). When the working texture is
+    /// shared with retained temporal history (TAA/SVGF retain the
+    /// working texture itself instead of a copy), copy it to a
+    /// fresh pooled texture first so the history is never mutated.
+    /// In the common recording order (temporal/lighting last, or
+    /// only out-of-place effects after them) the working texture is
+    /// uniquely owned and no copy is encoded at all.
+    fn ensure_unique_working(
+        &self,
+        encoder: &mut ngpu::api::CommandEncoder,
+        working: &mut SharedTexture,
+    ) -> Result<()> {
+        if Arc::strong_count(working) > 1 {
+            let size = [working.texture().width(), working.texture().height()];
+            let copy = self.acquire("ephekta-working-copy", size)?;
+            // Post mode 12 with scale 0 is an exact copy.
+            self.encode_post_pass(
+                encoder,
+                &copy,
+                size,
+                working.texture(),
+                working.texture(),
+                &[[0.0; 4]],
+                &[],
+                12,
+            )?;
+            *working = copy;
+        }
+        Ok(())
     }
 
     /// Clear + execute recorded operations in recording order into
@@ -2721,7 +2803,7 @@ impl Frame<'_> {
         &mut self,
     ) -> Result<(
         ngpu::api::CommandEncoder,
-        PooledTexture,
+        SharedTexture,
         ngpu::api::BindlessId,
         [u32; 2],
         Vec<Buffer>,
@@ -2754,9 +2836,11 @@ impl Frame<'_> {
         for op in std::mem::take(&mut self.ops) {
             match op {
                 FrameOp::Layer(layer) => {
+                    self.ensure_unique_working(&mut encoder, &mut working)?;
                     self.encode_layer(&mut encoder, &working, &layer, &mut retained)?;
                 }
                 FrameOp::Instances(batch) => {
+                    self.ensure_unique_working(&mut encoder, &mut working)?;
                     self.encode_geometry(&mut encoder, &working, &batch)?;
                 }
                 FrameOp::Lighting(scene) => {
@@ -2862,7 +2946,7 @@ impl Frame<'_> {
 /// texture is present only for [`Frame::finish`]; a caller-owned
 /// target stays with the caller.
 struct Finished {
-    texture: Option<PooledTexture>,
+    texture: Option<SharedTexture>,
     size: [u32; 2],
     meta: ColorMeta,
     fence: SubmissionIndex,
@@ -3189,7 +3273,7 @@ fn read_plane_bytes(fx: &Ephekta, plane: &Texture) -> Result<Vec<u8>> {
 /// Do not retain cloned references to it (contents change on reuse).
 /// GPU work may still be in flight: see [`OutputFrame::fence`].
 pub struct OutputFrame {
-    texture: PooledTexture,
+    texture: SharedTexture,
     size: [u32; 2],
     meta: ColorMeta,
     fence: SubmissionIndex,
@@ -3197,7 +3281,7 @@ pub struct OutputFrame {
 
 impl OutputFrame {
     #[must_use]
-    pub const fn texture(&self) -> &Texture {
+    pub fn texture(&self) -> &Texture {
         self.texture.texture()
     }
 
@@ -3471,8 +3555,62 @@ mod tests {
     }
 
     #[test]
+    fn layer_dispatch_rect_clamps_to_transformed_crop() {
+        // Identity 8x8 layer in a 64x48 frame: rect is the layer
+        // plus the one-pixel pad, clamped at the frame edge.
+        assert_eq!(
+            layer_dispatch_rect(Transform::identity(), [8.0, 8.0], [64, 48]),
+            Some([0, 0, 9, 9])
+        );
+        // Offset layer: dispatch follows the placement, not the
+        // whole frame.
+        let moved = Transform::identity().with_translate([40.0, 30.0]);
+        assert_eq!(
+            layer_dispatch_rect(moved, [8.0, 8.0], [64, 48]),
+            Some([39, 29, 10, 10])
+        );
+        // Negative scale flips about the anchor (translate point).
+        let flipped = Transform::identity()
+            .with_translate([32.0, 24.0])
+            .with_scale([-1.0, 1.0]);
+        assert_eq!(
+            layer_dispatch_rect(flipped, [8.0, 8.0], [64, 48]),
+            Some([23, 23, 10, 10])
+        );
+        // 90-degree rotation about the anchor swaps the extents.
+        let rotated = Transform::identity()
+            .with_translate([32.0, 24.0])
+            .with_rotation(std::f32::consts::FRAC_PI_2);
+        let rect = layer_dispatch_rect(rotated, [16.0, 4.0], [64, 48]).expect("rect");
+        // Extents swap (4 wide, 16 tall) plus padding; f32
+        // cos(pi/2) != 0 may widen the box by one more pixel.
+        assert!((6..=7).contains(&rect[2]), "{rect:?}");
+        assert!((18..=19).contains(&rect[3]), "{rect:?}");
+        // Partially off-frame clamps; fully off-frame is None.
+        let partial = Transform::identity().with_translate([-4.0, 44.0]);
+        assert_eq!(
+            layer_dispatch_rect(partial, [8.0, 8.0], [64, 48]),
+            Some([0, 43, 5, 5])
+        );
+        let off = Transform::identity().with_translate([1000.0, 0.0]);
+        assert_eq!(layer_dispatch_rect(off, [8.0, 8.0], [64, 48]), None);
+        let off_neg = Transform::identity().with_translate([-100.0, -100.0]);
+        assert_eq!(layer_dispatch_rect(off_neg, [8.0, 8.0], [64, 48]), None);
+        // Extreme finite transforms clamp instead of overflowing.
+        let huge = Transform::identity()
+            .with_translate([1.0e30, 0.0])
+            .with_scale([1.0e20, 1.0]);
+        assert_eq!(layer_dispatch_rect(huge, [8.0, 8.0], [64, 48]), None);
+        // A frame-filling layer covers the whole frame.
+        assert_eq!(
+            layer_dispatch_rect(Transform::identity(), [64.0, 48.0], [64, 48]),
+            Some([0, 0, 64, 48])
+        );
+    }
+
+    #[test]
     fn composite_params_use_buffer_not_user_words() {
-        // 24 layer words exceed ngpu's 8 push-constant user slots;
+        // 26 layer words exceed ngpu's 8 push-constant user slots;
         // as entry scalars they generated undefined `_uw8`..`_uw16`.
         let source = include_str!("shader/composite.slang");
         assert!(source.contains("BufRO<uint> params"));

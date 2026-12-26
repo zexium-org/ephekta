@@ -1689,3 +1689,62 @@ fn planar_output_rejects_unsuitable_targets() {
     assert_eq!(finished.meta(), ColorMeta::bt709_limited());
     assert!(finished.is_complete(&fx));
 }
+
+#[test]
+fn small_offset_and_offscreen_layers_composite_exactly() {
+    let Some((device, queue)) = gpu() else { return };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // 4x4 solid red source (solid_texture is 4x4).
+    let red = solid_texture(&device, &queue, [1.0, 0.0, 0.0, 1.0]);
+    let green = solid_texture(&device, &queue, [0.0, 1.0, 0.0, 1.0]);
+    let mut frame = fx.begin(linear_desc([64, 48])).expect("begin");
+    // Small layer at an offset: the composite dispatch is clamped
+    // to its AABB, but the covered pixels must be exactly the
+    // layer rectangle and everything else transparent.
+    frame
+        .layer(
+            LayerSource::Rgba(&red),
+            ColorMeta::linear709(),
+            Transform::identity().with_translate([40.0, 30.0]),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("offset layer");
+    // Fully off-frame layer: no dispatch, no pixels.
+    frame
+        .layer(
+            LayerSource::Rgba(&green),
+            ColorMeta::linear709(),
+            Transform::identity().with_translate([1000.0, 1000.0]),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("offscreen layer");
+    // Partially off-frame layer at the corner.
+    frame
+        .layer(
+            LayerSource::Rgba(&green),
+            ColorMeta::linear709(),
+            Transform::identity().with_translate([-2.0, -2.0]),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("partial layer");
+    let pixels = frame
+        .finish()
+        .expect("finish")
+        .read_pixels(&fx)
+        .expect("readback");
+    assert_eq!(pixels.len(), 64 * 48);
+    for (i, px) in pixels.iter().enumerate() {
+        let (x, y) = (i % 64, i / 64);
+        let expected = if (40..44).contains(&x) && (30..34).contains(&y) {
+            [1.0, 0.0, 0.0]
+        } else if x < 2 && y < 2 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        assert_close(*px, expected, 2e-3);
+    }
+}

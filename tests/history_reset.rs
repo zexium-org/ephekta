@@ -212,3 +212,113 @@ fn interleaved_recording_and_finish_order_history() {
         cut_px[boundary]
     );
 }
+
+#[test]
+fn layer_after_taa_does_not_mutate_retained_history() {
+    let Some((device, queue)) = common::gpu() else {
+        return;
+    };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let white_left = halves(&device, &queue, 235, 16);
+    let black_left = halves(&device, &queue, 16, 235);
+    let black = halves(&device, &queue, 16, 16);
+    let boundary = 32 * 64 + 31;
+
+    // Frame 1: TAA retains the resolved white-left image as
+    // history (shared ownership, no copy), then an opaque black
+    // layer composites over it in place. Copy-on-write must keep
+    // the retained history white-left.
+    let mut frame = fx.begin(desc()).expect("begin");
+    frame
+        .layer(
+            LayerSource::Video(&white_left),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer");
+    frame.taa(TaaOptions::new(0.15)).expect("taa");
+    frame
+        .layer(
+            LayerSource::Video(&black),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("cover layer");
+    let covered = frame
+        .finish()
+        .expect("finish")
+        .read_pixels(&fx)
+        .expect("readback");
+    assert!(
+        covered[boundary][0] < 0.1,
+        "covered {:?}",
+        covered[boundary]
+    );
+
+    // Frame 2: black-left TAA ghosts from the retained white-left
+    // history. If the cover layer had mutated the history texture,
+    // there would be no ghost.
+    let ghosted = render_taa(&fx, &black_left);
+    assert!(
+        ghosted[boundary][0] > 0.5,
+        "expected TAA ghost from unmutated history, got {:?}",
+        ghosted[boundary]
+    );
+}
+
+#[test]
+fn layer_after_lighting_does_not_mutate_retained_history() {
+    let Some((device, queue)) = common::gpu() else {
+        return;
+    };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let black = halves(&device, &queue, 16, 16);
+    let center = 32 * 64 + 32;
+    let quads = [LitQuad::new([32.0, 32.0, 10.0], [30.0, 30.0], [1.0; 3])];
+    let lights = [Light::Directional {
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        radius: 0.0,
+    }];
+    let options = LightingOptions::new()
+        .with_shadow_samples(1)
+        .with_ambient([0.0; 3])
+        .with_environment([0.0; 3])
+        .with_denoise_iterations(0)
+        .with_temporal_alpha(0.2)
+        .with_gi_strength(0.0);
+
+    // Bright lighting retains its denoised texture as SVGF history
+    // (shared ownership, no copy); an opaque black layer over it
+    // must copy-on-write instead of mutating the history.
+    let mut frame = fx.begin(desc()).expect("begin");
+    frame.lighting(&quads, &lights, options).expect("lighting");
+    frame
+        .layer(
+            LayerSource::Video(&black),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("cover layer");
+    let covered = frame
+        .finish()
+        .expect("finish")
+        .read_pixels(&fx)
+        .expect("readback");
+    assert!(covered[center][0] < 0.1, "covered {:?}", covered[center]);
+
+    // Black albedo next frame still ghosts from the bright history.
+    let ghosted = render_lit(&fx, [0.0; 3]);
+    assert!(
+        ghosted[center][0] > 0.4,
+        "expected SVGF ghost from unmutated history, got {:?}",
+        ghosted[center]
+    );
+}
