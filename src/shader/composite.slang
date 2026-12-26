@@ -8,11 +8,13 @@ import ngpu_std;
 // blend: 0=normal 1=add 2=screen 3=multiply 4=overlay 5=lighten 6=darken
 //        7=alpha mask 8=luma mask
 // Layer parameters arrive in a params buffer, not push-constant user
-// words: 23 words exceed ngpu's 8-word user slot limit.
+// words: 24 words exceed ngpu's 8-word user slot limit.
 // params: [width, height, src_width, src_height, mode, matrix, range,
 //          transfer, primaries, working, blend, opacity bits, tx bits,
 //          ty bits, sx bits, sy bits, rotation bits, anchor x/y bits,
-//          crop origin x/y bits, crop size x/y bits]
+//          crop origin x/y bits, crop size x/y bits, chroma siting]
+// chroma siting: H.273 chroma_sample_loc_type 0=left 1=center
+//        2=top-left 3=top 4=bottom-left 5=bottom (4:2:0 modes)
 // Placement is in actual pixels: the (cropped) source at scale 1
 // occupies crop-size frame pixels, anchored at `anchor` (cropped-layer
 // pixels) landing on translate; rotation is about the anchor and a
@@ -21,6 +23,24 @@ import ngpu_std;
 float4 load_clamped(Interpolated<float4> tex, int2 p, int2 size) {
     int2 c = clamp(p, int2(0, 0), size - int2(1, 1));
     return tex.Load(int3(c.x, c.y, 0));
+}
+
+// Offset of the chroma sample center from the top-left corner of
+// its 2x2 luma block, in luma pixels (mirrors ChromaSiting::offset).
+float2 chroma_offset(uint siting) {
+    if (siting == 1u) { return float2(1.0, 1.0); }
+    if (siting == 2u) { return float2(0.5, 0.5); }
+    if (siting == 3u) { return float2(1.0, 0.5); }
+    if (siting == 4u) { return float2(0.5, 1.5); }
+    if (siting == 5u) { return float2(1.0, 1.5); }
+    return float2(0.5, 1.0);
+}
+
+// Luma-space position to chroma-plane position (texel centers at
+// half-integers, as sample_bilinear expects): chroma texel i is
+// centered at luma 2i + offset.
+float2 chroma_pos(float2 src_pos, uint siting) {
+    return (src_pos - chroma_offset(siting)) * 0.5 + 0.5;
 }
 
 float4 sample_bilinear(Interpolated<float4> tex, float2 pos, int2 size) {
@@ -122,6 +142,7 @@ void cs_main(DirectSpatial<float4> dst,
     float2 anchor = float2(asfloat(params[17]), asfloat(params[18]));
     float2 crop_origin = float2(asfloat(params[19]), asfloat(params[20]));
     float2 crop_size = float2(asfloat(params[21]), asfloat(params[22]));
+    uint siting = params[23];
     if (id.x >= width || id.y >= height) { return; }
     // Inverse transform: destination pixel center to cropped-layer
     // space (actual pixels, not normalized to the frame).
@@ -149,18 +170,23 @@ void cs_main(DirectSpatial<float4> dst,
         uint bits = 8u;
         if (mode == 1u) {
             float y = sample_bilinear(plane0, sample_pos, src_size).x;
-            float2 uv = load_clamped(plane1, int2(src_pos / 2.0), half_size).xy;
+            float2 uv = sample_bilinear(plane1, chroma_pos(sample_pos, siting),
+                                        half_size).xy;
             yuv = float3(y, uv.x, uv.y);
         } else if (mode == 2u) {
             float y = sample_bilinear(plane0, sample_pos, src_size).x;
-            float u = load_clamped(plane1, int2(src_pos / 2.0), half_size).x;
-            float v = load_clamped(plane2, int2(src_pos / 2.0), half_size).x;
+            float2 cpos = chroma_pos(sample_pos, siting);
+            float u = sample_bilinear(plane1, cpos, half_size).x;
+            float v = sample_bilinear(plane2, cpos, half_size).x;
             yuv = float3(y, u, v);
         } else {
             bits = 10u;
             float4 y_texel = sample_bilinear(plane0, sample_pos, src_size);
             float y = ngpu_p010_decode(y_texel.xy);
-            float4 uv_texel = load_clamped(plane1, int2(src_pos / 2.0), half_size);
+            // Packed 10-bit codes cannot be bilinear-mixed; take
+            // the chroma texel whose sited center is nearest.
+            int2 ctexel = int2(floor(chroma_pos(sample_pos, siting)));
+            float4 uv_texel = load_clamped(plane1, ctexel, half_size);
             float u = ngpu_p010_decode(uv_texel.xy);
             float v = ngpu_p010_decode(uv_texel.zw);
             yuv = float3(y, u, v);

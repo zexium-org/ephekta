@@ -55,7 +55,10 @@ pub mod post;
 pub mod reference;
 pub mod temporal;
 
-pub use color::{ColorMeta, Matrix, Output, Primaries, Range, ToneMap, Transfer, WorkingSpace};
+pub use color::{
+    ChromaSiting, ColorMeta, HdrMetadata, MasteringDisplay, Matrix, Output, Primaries, Range,
+    ToneMap, Transfer, WorkingSpace,
+};
 pub use geometry::{Instance, Shape};
 use graph::{Graph, Pass};
 pub use import::{ImportedFrame, ImportedTexture};
@@ -142,13 +145,16 @@ impl From<NgpuError> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Description of one frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct FrameDesc {
     pub size: [u32; 2],
     pub working: WorkingSpace,
     pub output: Output,
     pub tone_map: ToneMap,
+    /// Static HDR metadata attached to the finished frame's
+    /// [`ColorMeta`] (see [`FrameDesc::with_hdr`]).
+    pub hdr: Option<HdrMetadata>,
 }
 
 impl FrameDesc {
@@ -162,6 +168,7 @@ impl FrameDesc {
             working: WorkingSpace::Linear709,
             output: Output::SdrSrgb,
             tone_map: ToneMap::Auto,
+            hdr: None,
         }
     }
 
@@ -186,6 +193,18 @@ impl FrameDesc {
     #[must_use]
     pub const fn with_tone_map(mut self, tone_map: ToneMap) -> Self {
         self.tone_map = tone_map;
+        self
+    }
+
+    /// Attach static HDR metadata (mastering volume, `MaxCLL`,
+    /// `MaxFALL`) to the finished frame. It is carried verbatim
+    /// into [`OutputFrame::meta`] / [`TargetFrame::meta`]; ephekta
+    /// does not measure content light levels, so the values are
+    /// the caller's claim about the output (meaningful for the
+    /// HDR outputs; attached as given for any output).
+    #[must_use]
+    pub const fn with_hdr(mut self, hdr: HdrMetadata) -> Self {
+        self.hdr = Some(hdr);
         self
     }
 }
@@ -920,6 +939,18 @@ const fn primaries_code(primaries: Primaries) -> u32 {
         Primaries::Bt709 => 1,
         Primaries::Bt2020 => 2,
         Primaries::Srgb => 3,
+    }
+}
+
+/// H.273 `chroma_sample_loc_type` numbering.
+const fn chroma_siting_code(siting: ChromaSiting) -> u32 {
+    match siting {
+        ChromaSiting::Left => 0,
+        ChromaSiting::Center => 1,
+        ChromaSiting::TopLeft => 2,
+        ChromaSiting::Top => 3,
+        ChromaSiting::BottomLeft => 4,
+        ChromaSiting::Bottom => 5,
     }
 }
 
@@ -2196,7 +2227,7 @@ impl Frame<'_> {
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
-        // Layer parameters (23 words) exceed ngpu's 8 push-constant
+        // Layer parameters (24 words) exceed ngpu's 8 push-constant
         // user slots, so each layer gets a params buffer (same
         // pattern as the post pass).
         let t = layer.transform;
@@ -2234,6 +2265,7 @@ impl Frame<'_> {
             crop.origin[1].to_bits(),
             crop.size[0].to_bits(),
             crop.size[1].to_bits(),
+            chroma_siting_code(layer.meta.chroma_siting),
         ];
         let params =
             self.storage_buffer("ephekta-composite-params", (words.len() * 4) as u64, 4)?;
@@ -2383,7 +2415,11 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
-        let meta = self.desc.output.meta(self.desc.working);
+        let meta = self
+            .desc
+            .output
+            .meta(self.desc.working)
+            .with_hdr(self.desc.hdr);
         if let Some(target) = target {
             // Linear output also goes through the pass (code 3) here:
             // the working texture is pooled, the target is not.
@@ -2511,6 +2547,13 @@ impl TargetFrame {
         self.meta
     }
 
+    /// Static HDR metadata attached via [`FrameDesc::with_hdr`],
+    /// when set. Same value as `meta().hdr`.
+    #[must_use]
+    pub const fn hdr(&self) -> Option<HdrMetadata> {
+        self.meta.hdr
+    }
+
     /// Completion fence for the submission that wrote the target.
     /// Later submissions on the same queue are ordered after it; wait
     /// on it before use from another queue, device, or external
@@ -2606,6 +2649,13 @@ impl OutputFrame {
         self.meta
     }
 
+    /// Static HDR metadata attached via [`FrameDesc::with_hdr`],
+    /// when set. Same value as `meta().hdr`.
+    #[must_use]
+    pub const fn hdr(&self) -> Option<HdrMetadata> {
+        self.meta.hdr
+    }
+
     /// Read RGBA values as `f32` (verification / preview). The readback
     /// is submitted on the same queue after this frame and waited on,
     /// so no prior [`OutputFrame::wait`] is needed.
@@ -2696,6 +2746,31 @@ mod tests {
     }
 
     #[test]
+    fn chroma_siting_presets_and_hdr_roundtrip() {
+        assert_eq!(ColorMeta::bt601_limited().chroma_siting, ChromaSiting::Left);
+        assert_eq!(ColorMeta::bt709_limited().chroma_siting, ChromaSiting::Left);
+        assert_eq!(
+            ColorMeta::bt2020_pq_limited().chroma_siting,
+            ChromaSiting::TopLeft
+        );
+        assert_eq!(ColorMeta::srgb_full().hdr, None);
+        let hdr = HdrMetadata::new()
+            .with_mastering(MasteringDisplay::dci_p3_d65(1000.0, 0.0001))
+            .with_max_cll(800.0)
+            .with_max_fall(200.0);
+        assert!(!hdr.is_empty());
+        assert!(HdrMetadata::new().is_empty());
+        let meta = ColorMeta::bt2020_pq_limited()
+            .with_chroma_siting(ChromaSiting::Center)
+            .with_hdr(Some(hdr));
+        assert_eq!(meta.chroma_siting, ChromaSiting::Center);
+        assert_eq!(meta.hdr, Some(hdr));
+        assert_eq!(hdr.mastering.map(|m| m.white_point), Some([0.3127, 0.3290]));
+        assert_eq!(FrameDesc::new([1, 1]).hdr, None);
+        assert_eq!(FrameDesc::new([1, 1]).with_hdr(hdr).hdr, Some(hdr));
+    }
+
+    #[test]
     fn tone_map_auto_resolves_by_output() {
         assert_eq!(ToneMap::Auto.resolve(Output::SdrSrgb), ToneMap::Aces);
         assert_eq!(ToneMap::Auto.resolve(Output::HdrPq), ToneMap::None);
@@ -2710,7 +2785,7 @@ mod tests {
 
     #[test]
     fn composite_params_use_buffer_not_user_words() {
-        // 23 layer words exceed ngpu's 8 push-constant user slots;
+        // 24 layer words exceed ngpu's 8 push-constant user slots;
         // as entry scalars they generated undefined `_uw8`..`_uw16`.
         let source = include_str!("shader/composite.slang");
         assert!(source.contains("BufRO<uint> params"));

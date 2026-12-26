@@ -41,9 +41,10 @@ mod post;
 use common::gpu;
 use ephekta::reference;
 use ephekta::{
-    Blend, ColorMeta, CropRect, Ephekta, Error, ExternalHandle, FrameDesc, ImportedFrame,
-    ImportedTexture, LayerSource, Light, LightingOptions, LitQuad, Output, PlanarVideoFrame,
-    ShadowMode, ToneMap, Transform, VideoFormat, WorkingSpace,
+    Blend, ChromaSiting, ColorMeta, CropRect, Ephekta, Error, ExternalHandle, FrameDesc,
+    HdrMetadata, ImportedFrame, ImportedTexture, LayerSource, Light, LightingOptions, LitQuad,
+    MasteringDisplay, Output, PlanarVideoFrame, ShadowMode, ToneMap, Transform, VideoFormat,
+    WorkingSpace,
 };
 
 fn linear_desc(size: [u32; 2]) -> FrameDesc {
@@ -193,6 +194,78 @@ fn nv12_bt709_matches_reference() {
         assert_close(*px, expected, 2e-3);
         assert!((px[3] - 1.0).abs() < 2e-3);
     }
+}
+
+#[test]
+fn nv12_chroma_siting_changes_upsampling() {
+    let Some((device, queue)) = gpu() else { return };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    // 8x4 NV12: neutral luma, chroma Cb ramp 64,96,128,160 across
+    // the 4 chroma columns (Cr neutral), constant vertically.
+    let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 8, 4).expect("video");
+    let mut uv = Vec::new();
+    for _ in 0..2 {
+        for cb in [64u8, 96, 128, 160] {
+            uv.extend_from_slice(&[cb, 128]);
+        }
+    }
+    video.upload(&queue, &[&[128u8; 32], &uv]).expect("upload");
+    let cb_plane = [64.0f32, 96.0, 128.0, 160.0, 64.0, 96.0, 128.0, 160.0].map(|v| v / 255.0);
+    for siting in [ChromaSiting::Left, ChromaSiting::Center] {
+        let meta = ColorMeta::bt709_limited().with_chroma_siting(siting);
+        let mut frame = fx.begin(linear_desc([8, 4])).expect("begin");
+        frame
+            .layer(
+                LayerSource::Video(&video),
+                meta,
+                Transform::identity(),
+                Blend::Normal,
+                1.0,
+            )
+            .expect("layer");
+        let out = frame.finish().expect("finish");
+        let pixels = out.read_pixels(&fx).expect("readback");
+        for (i, px) in pixels.iter().enumerate() {
+            #[expect(clippy::cast_precision_loss)]
+            let pos = [(i % 8) as f32 + 0.5, (i / 8) as f32 + 0.5];
+            let cb = reference::sample_bilinear_plane(
+                &cb_plane,
+                [4, 2],
+                reference::chroma_sample_pos(pos, siting),
+            );
+            let expected = reference::yuv_to_working(
+                [128.0 / 255.0, cb, 128.0 / 255.0],
+                meta,
+                8,
+                WorkingSpace::Linear709,
+            );
+            assert_close(*px, expected, 5e-3);
+        }
+    }
+}
+
+#[test]
+fn hdr_metadata_reaches_output_frame() {
+    let Some((device, queue)) = gpu() else { return };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let hdr = HdrMetadata::new()
+        .with_mastering(MasteringDisplay::bt2020_d65(4000.0, 0.0001))
+        .with_max_cll(1000.0)
+        .with_max_fall(250.0);
+    let desc = FrameDesc::new([4, 4])
+        .with_output(Output::HdrPq)
+        .with_hdr(hdr);
+    let out = fx.begin(desc).expect("begin").finish().expect("finish");
+    assert_eq!(out.hdr(), Some(hdr));
+    assert_eq!(out.meta().hdr, Some(hdr));
+    assert_eq!(out.meta().primaries, ephekta::Primaries::Bt2020);
+    // Without with_hdr the metadata stays absent, not zeroed.
+    let plain = fx
+        .begin(FrameDesc::new([4, 4]).with_output(Output::HdrPq))
+        .expect("begin")
+        .finish()
+        .expect("finish");
+    assert_eq!(plain.hdr(), None);
 }
 
 #[test]

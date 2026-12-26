@@ -5,8 +5,8 @@
 //! `2e-3` absolute in linear space.
 
 use crate::{
-    Blend, ColorMeta, CropRect, Matrix, Output, Primaries, Range, ToneMap, Transfer, Transform,
-    WorkingSpace,
+    Blend, ChromaSiting, ColorMeta, CropRect, Matrix, Output, Primaries, Range, ToneMap, Transfer,
+    Transform, WorkingSpace,
 };
 
 const fn kr_kb(matrix: Matrix) -> (f32, f32) {
@@ -133,6 +133,44 @@ pub fn yuv_to_working(
 ) -> [f32; 3] {
     let rgb = ycbcr_to_rgb(yuv, meta, bits);
     convert_primaries(to_linear(rgb, meta.transfer), meta.primaries, working)
+}
+
+/// Chroma-plane position for a luma-space position under 4:2:0
+/// `siting`.
+///
+/// Chroma texel `i` is centered at luma
+/// `2i + siting.offset()`; the returned position uses the same
+/// convention as luma positions (texel centers at half-integers),
+/// so it feeds [`sample_bilinear_plane`] directly. Mirrors the
+/// composite shader's `chroma_pos`.
+#[must_use]
+pub fn chroma_sample_pos(src_pos: [f32; 2], siting: ChromaSiting) -> [f32; 2] {
+    let offset = siting.offset();
+    [
+        (src_pos[0] - offset[0]).mul_add(0.5, 0.5),
+        (src_pos[1] - offset[1]).mul_add(0.5, 0.5),
+    ]
+}
+
+/// Bilinear sample of a single-channel plane (row-major, `size`
+/// texels) at `pos`, texel centers at half-integers, clamped at
+/// the edges. Mirrors the composite shader's `sample_bilinear`.
+#[must_use]
+#[expect(clippy::cast_possible_truncation)]
+pub fn sample_bilinear_plane(plane: &[f32], size: [u32; 2], pos: [f32; 2]) -> f32 {
+    let load = |x: i32, y: i32| {
+        let max = size.map(|v| i32::try_from(v).unwrap_or(i32::MAX) - 1);
+        let cx = usize::try_from(x.clamp(0, max[0])).unwrap_or(0);
+        let cy = usize::try_from(y.clamp(0, max[1])).unwrap_or(0);
+        let stride = usize::try_from(size[0]).unwrap_or(0);
+        plane.get(cy * stride + cx).copied().unwrap_or(0.0)
+    };
+    let base = [(pos[0] - 0.5).floor() + 0.5, (pos[1] - 0.5).floor() + 0.5];
+    let frac = [pos[0] - base[0], pos[1] - base[1]];
+    let p = [(base[0] - 0.5) as i32, (base[1] - 0.5) as i32];
+    let top = load(p[0], p[1]).mul_add(1.0 - frac[0], load(p[0] + 1, p[1]) * frac[0]);
+    let bottom = load(p[0], p[1] + 1).mul_add(1.0 - frac[0], load(p[0] + 1, p[1] + 1) * frac[0]);
+    top.mul_add(1.0 - frac[1], bottom * frac[1])
 }
 
 /// RGB input conversion to linear working-space RGB.
@@ -471,6 +509,54 @@ mod tests {
         let masked = blend(dst, [0.0, 0.0, 0.0, 0.5], Blend::AlphaMask, 1.0);
         assert_eq!(masked[3], 0.5);
     }
+    #[test]
+    fn chroma_siting_offsets_and_positions() {
+        // H.273 types 0-5 in declaration order.
+        let all = [
+            (ChromaSiting::Left, [0.5, 1.0]),
+            (ChromaSiting::Center, [1.0, 1.0]),
+            (ChromaSiting::TopLeft, [0.5, 0.5]),
+            (ChromaSiting::Top, [1.0, 0.5]),
+            (ChromaSiting::BottomLeft, [0.5, 1.5]),
+            (ChromaSiting::Bottom, [1.0, 1.5]),
+        ];
+        for (siting, offset) in all {
+            assert_eq!(siting.offset(), offset, "{siting:?}");
+            // At the sited center of block (0,0) the chroma position
+            // is texel (0,0)'s center; one block over it is (1,1)'s.
+            assert_eq!(chroma_sample_pos(offset, siting), [0.5, 0.5]);
+            assert_eq!(
+                chroma_sample_pos([offset[0] + 2.0, offset[1] + 2.0], siting),
+                [1.5, 1.5]
+            );
+        }
+        assert_eq!(ChromaSiting::default(), ChromaSiting::Left);
+    }
+
+    #[test]
+    fn chroma_bilinear_depends_on_siting() {
+        // 2x1 chroma plane, values 0 and 1: at luma x=1.5 (center
+        // of the second luma column) Left siting (chroma centered
+        // at x=0.5 and 2.5) interpolates halfway, Center siting
+        // (centered at x=1.0 and 3.0) a quarter of the way.
+        let plane = [0.0f32, 1.0];
+        let left = sample_bilinear_plane(
+            &plane,
+            [2, 1],
+            chroma_sample_pos([1.5, 0.5], ChromaSiting::Left),
+        );
+        let center = sample_bilinear_plane(
+            &plane,
+            [2, 1],
+            chroma_sample_pos([1.5, 0.5], ChromaSiting::Center),
+        );
+        assert!((left - 0.5).abs() < 1e-6, "{left}");
+        assert!((center - 0.25).abs() < 1e-6, "{center}");
+        // Edge clamp: far outside returns the edge texel.
+        assert_eq!(sample_bilinear_plane(&plane, [2, 1], [-10.0, 0.5]), 0.0);
+        assert_eq!(sample_bilinear_plane(&plane, [2, 1], [10.0, 0.5]), 1.0);
+    }
+
     #[test]
     fn layer_placement_is_actual_size_not_frame_stretch() {
         // 4x4 source in a larger frame: identity covers only 4x4 pixels.
