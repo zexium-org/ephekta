@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (device, queue) = Device::new(
         adapter.request_runtime(&RuntimeDescriptor::default())?,
     )?;
-    let mut fx = Ephekta::new(&device, &queue)?;
+    let fx = Ephekta::new(&device, &queue)?;
 
     // A caller-owned ngpu texture (decoder output, uploaded image,
     // ...); its color metadata travels with it.
@@ -81,6 +81,14 @@ adjustment) and match enums with a wildcard arm, so new variants
 and fields are non-breaking. `ephekta::ngpu` re-exports the ngpu
 this crate was built against; it deliberately tracks ngpu's latest
 main with no version pin, so ngpu API changes flow through.
+
+`Ephekta::begin` takes `&self`: several frames can be recorded at
+the same time from one context and finished in any order. Temporal
+history (TAA/SVGF) is shared and is consumed and replaced at
+`finish` time, so finish order defines the history chain;
+interleaving two temporal streams on one context mixes their
+history. Use separate contexts, or `reset_history` between
+finishes, when streams must stay independent.
 
 ## Testing
 

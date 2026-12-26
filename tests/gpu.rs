@@ -64,7 +64,7 @@ fn assert_close(actual: [f32; 4], expected: [f32; 3], tol: f32) {
 #[test]
 fn empty_frame_is_transparent_black() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let frame = fx.begin(linear_desc([64, 64])).expect("begin");
     assert_eq!(frame.layer_count(), 0);
     let out = frame.finish().expect("finish");
@@ -78,7 +78,7 @@ fn empty_frame_is_transparent_black() {
 #[test]
 fn pipelines_are_lazy_and_shared_between_instances() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let cache = fx.pipeline_cache();
     // Construction compiles nothing.
     assert_eq!(cache.created_count(), 0);
@@ -97,7 +97,7 @@ fn pipelines_are_lazy_and_shared_between_instances() {
     assert_eq!(cache.created_count(), 2);
     // A second instance sharing the cache reuses both pipelines
     // instead of recompiling them.
-    let mut export = Ephekta::with_pipeline_cache(
+    let export = Ephekta::with_pipeline_cache(
         &device,
         &queue,
         ephekta::DEFAULT_POOL_BUDGET,
@@ -118,7 +118,7 @@ fn pipelines_are_lazy_and_shared_between_instances() {
 #[test]
 fn finish_is_async_and_fence_orders_frames() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // Two frames in flight without waiting between them.
     let first = fx
         .begin(linear_desc([64, 64]))
@@ -155,14 +155,14 @@ fn finish_is_async_and_fence_orders_frames() {
 #[test]
 fn zero_size_is_error() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     assert!(fx.begin(FrameDesc::new([0, 64])).is_err());
 }
 
 #[test]
 fn nv12_bt709_matches_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // 4x4 NV12, BT.709 limited red: Y=63, Cb=102, Cr=240.
     let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
     video
@@ -198,7 +198,7 @@ fn nv12_bt709_matches_reference() {
 #[test]
 fn p010_bt2020_pq_matches_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // P010 gray at PQ code for ~1000 nits: Y10=723 (limited), chroma neutral 512.
     // Stored as 16-bit LE with the 10-bit code in the top bits.
     let y16 = (723u16 << 6).to_le_bytes();
@@ -235,7 +235,7 @@ fn p010_bt2020_pq_matches_reference() {
 #[test]
 fn srgb_output_with_aces_matches_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // NV12 white through ACES + sRGB encode.
     let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
     video
@@ -305,8 +305,8 @@ fn import_rejects_bogus_dma_buf_gracefully() {
 fn sdf_circle_and_oit_order_independence() {
     use ephekta::{Instance, Shape};
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let render = |fx: &mut Ephekta, instances: &[Instance]| {
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let render = |fx: &Ephekta, instances: &[Instance]| {
         let mut frame = fx.begin(linear_desc([64, 64])).expect("begin");
         frame.instances(instances, None).expect("instances");
         let out = frame.finish().expect("finish");
@@ -314,7 +314,7 @@ fn sdf_circle_and_oit_order_independence() {
     };
     // Opaque red ellipse: center red, corner transparent.
     let pixels = render(
-        &mut fx,
+        &fx,
         &[Instance::shape(
             Shape::Ellipse,
             [32.0, 32.0],
@@ -338,8 +338,8 @@ fn sdf_circle_and_oit_order_independence() {
         [16.0, 16.0],
         [0.0, 0.0, 1.0, 0.5],
     );
-    let forward = render(&mut fx, &[a, b]);
-    let reverse = render(&mut fx, &[b, a]);
+    let forward = render(&fx, &[a, b]);
+    let reverse = render(&fx, &[b, a]);
     for (x, y) in forward.iter().zip(&reverse) {
         for i in 0..4 {
             assert!((x[i] - y[i]).abs() < 2e-3, "{x:?} vs {y:?}");
@@ -353,7 +353,7 @@ fn sdf_circle_and_oit_order_independence() {
 fn hundred_thousand_instances() {
     use ephekta::{Instance, Shape};
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     #[expect(clippy::cast_precision_loss)]
     let instances: Vec<Instance> = (0..100_000u32)
         .map(|i| {
@@ -377,13 +377,13 @@ fn hundred_thousand_instances() {
 #[test]
 fn layer_placement_actual_size_crop_anchor() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // 4x4 NV12 white.
     let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
     video
         .upload(&queue, &[&[235u8; 16], &[128u8; 8]])
         .expect("upload");
-    let render = |fx: &mut Ephekta, transform: Transform| {
+    let render = |fx: &Ephekta, transform: Transform| {
         let mut frame = fx.begin(linear_desc([8, 8])).expect("begin");
         frame
             .layer(
@@ -398,7 +398,7 @@ fn layer_placement_actual_size_crop_anchor() {
         out.read_pixels(fx).expect("readback")
     };
     // Identity: actual 4x4 size at the origin, not stretched to 8x8.
-    let pixels = render(&mut fx, Transform::identity());
+    let pixels = render(&fx, Transform::identity());
     assert!(pixels[3 * 8 + 3][3] > 0.9, "{:?}", pixels[3 * 8 + 3]);
     assert_eq!(pixels[4 * 8 + 4], [0.0, 0.0, 0.0, 0.0]);
     assert_eq!(pixels[7 * 8 + 7], [0.0, 0.0, 0.0, 0.0]);
@@ -409,7 +409,7 @@ fn layer_placement_actual_size_crop_anchor() {
         .with_scale([2.0, 2.0])
         .with_anchor([1.0, 1.0])
         .with_crop(CropRect::new([1.0, 1.0], [2.0, 2.0]));
-    let pixels = render(&mut fx, placed);
+    let pixels = render(&fx, placed);
     assert!(pixels[2 * 8 + 2][3] > 0.9, "{:?}", pixels[2 * 8 + 2]);
     assert!(pixels[5 * 8 + 5][3] > 0.9, "{:?}", pixels[5 * 8 + 5]);
     assert_eq!(pixels[8 + 1], [0.0, 0.0, 0.0, 0.0]);
@@ -432,7 +432,7 @@ fn layer_placement_actual_size_crop_anchor() {
 #[test]
 fn layer_negative_scale_flips() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // 4x4 RGBA float: left half red, right half blue.
     let texture = device
         .create_texture(&TextureDesc {
@@ -520,7 +520,7 @@ fn target_texture(
 #[test]
 fn finish_to_writes_caller_target() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // NV12 BT.709 limited red, linear output into an 8-bit target.
     let video = PlanarVideoFrame::new(&device, VideoFormat::Nv12, 4, 4).expect("video");
     video
@@ -584,7 +584,7 @@ fn finish_to_writes_caller_target() {
 #[test]
 fn finish_to_rejects_invalid_targets() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let cases = [
         // Size mismatch.
         target_texture(
@@ -708,7 +708,7 @@ fn solid_texture(device: &Device, queue: &Queue, px: [f32; 4]) -> Texture {
 #[test]
 fn effect_between_layers_applies_in_recording_order() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let red = solid_texture(&device, &queue, [1.0, 0.0, 0.0, 1.0]);
     let green = solid_texture(&device, &queue, [0.0, 1.0, 0.0, 1.0]);
     let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
@@ -752,7 +752,7 @@ fn effect_between_layers_applies_in_recording_order() {
 #[test]
 fn operations_after_upscale_run_at_target_size() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let red = solid_texture(&device, &queue, [1.0, 0.0, 0.0, 1.0]);
     let mut frame = fx.begin(linear_desc([4, 4])).expect("begin");
     frame
@@ -810,7 +810,7 @@ fn ray_query_shadow() {
         eprintln!("skip: adapter does not report RAY_QUERY");
         return;
     }
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let floor = LitQuad::new([32.0, 32.0, 10.0], [30.0, 30.0], [1.0; 3]);
     let blocker = LitQuad::new([32.0, 32.0, 0.0], [10.0, 10.0], [0.0; 3]);
     let sun = Light::Directional {
@@ -1071,7 +1071,7 @@ fn bilinear_sample(pixels: &[[f32; 4]], size: [u32; 2], pos: [f32; 2], crop: Cro
 #[test]
 fn odd_size_gradient_checker_matches_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // Odd frame and source size: dispatch bounds, row pitch, and
     // readback all see non-multiple-of-anything extents.
     let size = [63, 47];
@@ -1103,7 +1103,7 @@ fn odd_size_gradient_checker_matches_reference() {
 #[expect(clippy::cast_precision_loss)]
 fn rotated_layer_matches_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // 8x4 source rotated 90 degrees into a 4x8 frame. The chosen
     // translate/anchor land every destination pixel center exactly
     // on a source texel center: dst (x, y) samples src (y, 3 - x).
@@ -1150,7 +1150,7 @@ fn rotated_layer_matches_reference() {
 #[test]
 fn all_blend_modes_match_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // Odd size and non-uniform dst/src patterns with varying alpha,
     // so every blend formula is checked per pixel, not at one point.
     let size = [17, 13];
@@ -1212,7 +1212,7 @@ fn all_blend_modes_match_reference() {
 #[test]
 fn crop_anchor_negative_scale_matches_reference() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // Crop the center 4x3 of an 8x6 pattern, flip horizontally with
     // a negative x scale, upscale 2x, and anchor the crop center on
     // the frame center. Sample positions fall between texels, so

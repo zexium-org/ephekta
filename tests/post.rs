@@ -17,7 +17,7 @@ fn desc(size: [u32; 2]) -> FrameDesc {
 /// test that every effect encodes and submits.
 fn render(effect: Effect) -> Option<Vec<[f32; 4]>> {
     let (device, queue) = gpu()?;
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let mut frame = fx.begin(desc([64, 64])).expect("begin");
     frame.effect(effect).expect("effect");
     let out = frame.finish().expect("finish");
@@ -104,7 +104,7 @@ fn all_effects_encode() {
 #[test]
 fn invalid_effect_is_error() {
     let Some((device, queue)) = gpu() else { return };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let mut frame = fx.begin(desc([8, 8])).expect("begin");
     assert!(frame.effect(Effect::GaussianBlur { sigma: -1.0 }).is_err());
 }

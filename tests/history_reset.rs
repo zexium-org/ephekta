@@ -31,7 +31,7 @@ fn halves(device: &Device, queue: &Queue, left: u8, right: u8) -> PlanarVideoFra
     video
 }
 
-fn render_taa(fx: &mut Ephekta, video: &PlanarVideoFrame) -> Vec<[f32; 4]> {
+fn render_taa(fx: &Ephekta, video: &PlanarVideoFrame) -> Vec<[f32; 4]> {
     let mut frame = fx.begin(desc()).expect("begin");
     frame
         .layer(
@@ -52,7 +52,7 @@ fn reset_history_stops_taa_ghosting() {
     let Some((device, queue)) = common::gpu() else {
         return;
     };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     // Resetting with no history yet is a no-op, and idempotent.
     fx.reset_history();
     fx.reset_history();
@@ -64,11 +64,11 @@ fn reset_history_stops_taa_ghosting() {
     // ghosting is observable here (uniform areas clamp it away).
     let boundary = 32 * 64 + 31;
 
-    let first = render_taa(&mut fx, &white_left);
+    let first = render_taa(&fx, &white_left);
     assert!(first[boundary][0] > 0.9, "first {first:?}");
     // Scene cut without reset: the white history ghosts into the
     // now-black left half.
-    let ghosted = render_taa(&mut fx, &black_left);
+    let ghosted = render_taa(&fx, &black_left);
     assert!(
         ghosted[boundary][0] > 0.5,
         "expected TAA ghost, got {:?}",
@@ -77,7 +77,7 @@ fn reset_history_stops_taa_ghosting() {
     // Same cut after reset: no history, the pixel is the current
     // frame's black.
     fx.reset_history();
-    let cut = render_taa(&mut fx, &black_left);
+    let cut = render_taa(&fx, &black_left);
     assert!(
         cut[boundary][0] < 0.1,
         "expected no ghost after reset, got {:?}",
@@ -85,7 +85,7 @@ fn reset_history_stops_taa_ghosting() {
     );
 }
 
-fn render_lit(fx: &mut Ephekta, albedo: [f32; 3]) -> Vec<[f32; 4]> {
+fn render_lit(fx: &Ephekta, albedo: [f32; 3]) -> Vec<[f32; 4]> {
     let quads = [LitQuad::new([32.0, 32.0, 10.0], [30.0, 30.0], albedo)];
     let lights = [Light::Directional {
         direction: [0.0, 0.0, 1.0],
@@ -111,24 +111,104 @@ fn reset_history_stops_svgf_ghosting() {
     let Some((device, queue)) = common::gpu() else {
         return;
     };
-    let mut fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let center = 32 * 64 + 32;
 
-    let bright = render_lit(&mut fx, [1.0; 3]);
+    let bright = render_lit(&fx, [1.0; 3]);
     assert!(bright[center][0] > 0.5, "bright {:?}", bright[center]);
     // Same geometry, black albedo: SVGF accumulation (alpha 0.2)
     // keeps most of the bright history.
-    let ghosted = render_lit(&mut fx, [0.0; 3]);
+    let ghosted = render_lit(&fx, [0.0; 3]);
     assert!(
         ghosted[center][0] > 0.4,
         "expected SVGF ghost, got {:?}",
         ghosted[center]
     );
     fx.reset_history();
-    let cut = render_lit(&mut fx, [0.0; 3]);
+    let cut = render_lit(&fx, [0.0; 3]);
     assert!(
         cut[center][0] < 0.05,
         "expected no ghost after reset, got {:?}",
         cut[center]
+    );
+}
+
+#[test]
+fn interleaved_recording_and_finish_order_history() {
+    let Some((device, queue)) = common::gpu() else {
+        return;
+    };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let white_left = halves(&device, &queue, 235, 16);
+    let black_left = halves(&device, &queue, 16, 235);
+    let boundary = 32 * 64 + 31;
+
+    // Two frames recorded alternately from one context, finished in
+    // the opposite order to recording. History is consumed at
+    // finish time, so the white frame (finished first) installs
+    // history and the black frame (finished second) ghosts from it,
+    // even though it was recorded first.
+    let mut black = fx.begin(desc()).expect("begin black");
+    black
+        .layer(
+            LayerSource::Video(&black_left),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer black");
+    let mut white = fx.begin(desc()).expect("begin white");
+    white
+        .layer(
+            LayerSource::Video(&white_left),
+            ColorMeta::bt709_limited(),
+            Transform::identity(),
+            Blend::Normal,
+            1.0,
+        )
+        .expect("layer white");
+    black.taa(TaaOptions::new(0.15)).expect("taa black");
+    white.taa(TaaOptions::new(0.15)).expect("taa white");
+
+    let white_px = white
+        .finish()
+        .expect("finish white")
+        .read_pixels(&fx)
+        .expect("readback white");
+    assert!(white_px[boundary][0] > 0.9, "white {white_px:?}");
+    let black_px = black
+        .finish()
+        .expect("finish black")
+        .read_pixels(&fx)
+        .expect("readback black");
+    assert!(
+        black_px[boundary][0] > 0.5,
+        "expected finish-order TAA ghost, got {:?}",
+        black_px[boundary]
+    );
+
+    // reset_history between finishes discards the retained history
+    // for the next finish, even if that frame was already recorded.
+    let mut cut = fx.begin(desc()).expect("begin cut");
+    cut.layer(
+        LayerSource::Video(&black_left),
+        ColorMeta::bt709_limited(),
+        Transform::identity(),
+        Blend::Normal,
+        1.0,
+    )
+    .expect("layer cut");
+    cut.taa(TaaOptions::new(0.15)).expect("taa cut");
+    fx.reset_history();
+    let cut_px = cut
+        .finish()
+        .expect("finish cut")
+        .read_pixels(&fx)
+        .expect("readback cut");
+    assert!(
+        cut_px[boundary][0] < 0.1,
+        "expected no ghost after reset, got {:?}",
+        cut_px[boundary]
     );
 }
