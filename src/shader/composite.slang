@@ -1,7 +1,8 @@
 import ngpu_std;
 
 // Composite one layer over the linear working buffer.
-// mode: 0=RGBA, 1=NV12, 2=YUV420P, 3=P010 (planes via ngpu video layout)
+// mode: 0=RGBA, 1=NV12, 2=YUV420P, 3=P010 (packed upload bytes),
+//       4=P010 (imported R16/Rg16 views) (planes via ngpu video layout)
 // matrix: 0=BT601, 1=BT709, 2=BT2020Ncl, 3=Identity
 // range: 0=limited, 1=full; transfer: 0=linear, 1=BT709, 2=sRGB, 3=PQ, 4=HLG
 // primaries: 0=BT601, 1=BT709, 2=BT2020, 3=sRGB; working: 0=709, 1=2020
@@ -185,6 +186,14 @@ void cs_main(DirectSpatial<float4> dst,
             float u = sample_bilinear(plane1, cpos, half_size).x;
             float v = sample_bilinear(plane2, cpos, half_size).x;
             yuv = float3(y, u, v);
+        } else if (mode == 4u) {
+            bits = 10u;
+            // Unorm16 with the code in the top 10 bits, to code / 1023.
+            float scale = 65535.0 / (64.0 * 1023.0);
+            float y = sample_bilinear(plane0, sample_pos, src_size).x;
+            float2 uv = sample_bilinear(plane1, chroma_pos(sample_pos, siting),
+                                        half_size).xy;
+            yuv = float3(y, uv.x, uv.y) * scale;
         } else {
             bits = 10u;
             float4 y_texel = sample_bilinear(plane0, sample_pos, src_size);

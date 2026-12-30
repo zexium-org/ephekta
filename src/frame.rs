@@ -6,6 +6,7 @@ use crate::{
     planes::PlaneScene,
 };
 use ngpu::api::Texture;
+use ngpu::api::TextureFormat;
 use std::cell::RefCell;
 use std::time::Instant;
 
@@ -201,6 +202,8 @@ impl Frame<'_> {
                     mode: match frame.format() {
                         VideoFormat::Nv12 => 1,
                         VideoFormat::Yuv420p => 2,
+                        // Imported planes are 16-bit views; uploads are packed bytes.
+                        VideoFormat::P010 if first.format() == TextureFormat::R16Unorm => 4,
                         VideoFormat::P010 => 3,
                     },
                     src_size: [frame.width(), frame.height()],
