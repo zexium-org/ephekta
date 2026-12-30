@@ -63,6 +63,7 @@ mod layer;
 pub mod lighting;
 mod output;
 mod pipeline;
+pub mod planes;
 pub mod post;
 pub mod reference;
 mod stats;
@@ -82,6 +83,7 @@ pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 pub use ngpu::api::{
     DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle, SubmissionIndex,
 };
+pub use planes::{FAR_DEPTH, MAX_PLANES, Plane, PlaneBuffers, PlaneLighting};
 pub use post::Effect;
 pub use temporal::{TaaOptions, UpscaleOptions};
 

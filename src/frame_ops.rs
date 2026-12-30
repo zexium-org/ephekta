@@ -1,6 +1,6 @@
 use crate::{
     Error, Finished, Frame, FrameOp, Output, OutputFrame, PipelineKind, Result, SharedTexture,
-    TaaOptions,
+    TaaOptions, planes::PlaneScene,
 };
 use ngpu::api::{Access, Buffer, ResourceAccess, ResourceUse, Texture};
 use std::sync::Arc;
@@ -77,7 +77,7 @@ impl Frame<'_> {
     /// Clear + execute recorded operations in recording order into
     /// the working texture. Returns the encoder (not yet submitted),
     /// the working texture, its read id, the final size, and params
-    /// buffers that must stay alive until after submit.
+    /// buffers and plane scenes that must stay alive until after submit.
     #[expect(clippy::type_complexity)]
     pub(crate) fn encode_ops(
         &mut self,
@@ -86,7 +86,7 @@ impl Frame<'_> {
         SharedTexture,
         ngpu::api::BindlessId,
         [u32; 2],
-        Vec<Buffer>,
+        (Vec<Buffer>, Vec<Box<PlaneScene>>),
     )> {
         let [w, h] = self.desc.size;
         let mut working = self.acquire("ephekta-working", self.desc.size)?;
@@ -116,6 +116,8 @@ impl Frame<'_> {
         // Execute in recording order. Params buffers stay alive
         // until after submit.
         let mut retained = Vec::new();
+        // Plane passes own their images, depth and velocity textures.
+        let mut plane_scenes = Vec::new();
         for op in std::mem::take(&mut self.ops) {
             match op {
                 FrameOp::Layer(layer) => {
@@ -125,6 +127,10 @@ impl Frame<'_> {
                 FrameOp::Instances(batch) => {
                     self.ensure_unique_working(&mut encoder, &mut working)?;
                     self.encode_geometry(&mut encoder, &working, &batch)?;
+                }
+                FrameOp::Planes(scene) => {
+                    working = self.encode_planes(&mut encoder, &scene)?;
+                    plane_scenes.push(scene);
                 }
                 FrameOp::Lighting(scene) => {
                     working = self.encode_lighting(&mut encoder, working, &scene)?;
@@ -161,7 +167,13 @@ impl Frame<'_> {
             .texture()
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
-        Ok((encoder, working, working_read_id, final_size, retained))
+        Ok((
+            encoder,
+            working,
+            working_read_id,
+            final_size,
+            (retained, plane_scenes),
+        ))
     }
 
     pub(crate) fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {

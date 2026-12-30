@@ -38,6 +38,15 @@ float3 rgb_to_hsl(float3 rgb) {
     return float3(h, s, l);
 }
 
+float3 straight(float4 color) {
+    return color.a > 0.0 ? color.rgb / color.a : color.rgb;
+}
+
+// Color operations work on straight color and leave clear pixels clear.
+float4 premultiply(float3 rgb, float4 source) {
+    return source.a > 0.0 ? float4(rgb * source.a, source.a) : source;
+}
+
 float hue_channel(float p, float q, float t) {
     if (t < 0.0) { t += 1.0; }
     if (t > 1.0) { t -= 1.0; }
@@ -122,7 +131,8 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
             sample_bilinear(src, uv + offset, src_size).r,
             center.g,
             sample_bilinear(src, uv - offset, src_size).b,
-            center.a);
+            max(center.a, max(sample_bilinear(src, uv + offset, src_size).a,
+                              sample_bilinear(src, uv - offset, src_size).a)));
     } else if (mode == 5u) {
         float scale = params[0].x;
         float4 map = sample_bilinear(aux, uv, aux_size);
@@ -133,19 +143,20 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
         float3 gamma = params[1].rgb;
         float3 gain = params[2].rgb;
         float saturation = params[3].x;
-        float3 v = center.rgb * gain + lift * (1.0 - clamp(center.rgb, 0.0, 1.0));
+        float3 color = straight(center);
+        float3 v = color * gain + lift * (1.0 - clamp(color, 0.0, 1.0));
         v = pow(max(v, 0.0), 1.0 / gamma);
         float luma = dot(v, float3(0.2126, 0.7152, 0.0722));
-        result = float4(luma + (v - luma) * saturation, center.a);
+        result = premultiply(luma + (v - luma) * saturation, center);
     } else if (mode == 7u) {
-        float3 x = center.rgb;
+        float3 x = straight(center);
         float3 rgb = float3(
             ((params[0].x * x.r + params[0].y) * x.r + params[0].z) * x.r + params[0].w,
             ((params[1].x * x.g + params[1].y) * x.g + params[1].z) * x.g + params[1].w,
             ((params[2].x * x.b + params[2].y) * x.b + params[2].z) * x.b + params[2].w);
-        result = float4(rgb, center.a);
+        result = premultiply(rgb, center);
     } else if (mode == 8u) {
-        float3 hsl = rgb_to_hsl(clamp(center.rgb, 0.0, 1.0));
+        float3 hsl = rgb_to_hsl(clamp(straight(center), 0.0, 1.0));
         float width_deg = params[1].y;
         float weight = 1.0;
         if (width_deg < 360.0) {
@@ -155,10 +166,10 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
         hsl.x += params[0].x * weight;
         hsl.y *= lerp(1.0, params[0].y, weight);
         hsl.z += params[0].z * weight;
-        result = float4(hsl_to_rgb(hsl), center.a);
+        result = premultiply(hsl_to_rgb(hsl), center);
     } else if (mode == 9u) {
         int n = int(params[0].x);
-        float3 coord = clamp(center.rgb, 0.0, 1.0) * float(n - 1);
+        float3 coord = clamp(straight(center), 0.0, 1.0) * float(n - 1);
         int3 base = int3(floor(coord));
         float3 f = coord - float3(base);
         int3 hi = min(base + 1, n - 1);
@@ -170,7 +181,7 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
                           lut[(hi.z * n + base.y) * n + hi.x].rgb, f.x);
         float3 c11 = lerp(lut[(hi.z * n + hi.y) * n + base.x].rgb,
                           lut[(hi.z * n + hi.y) * n + hi.x].rgb, f.x);
-        result = float4(lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z), center.a);
+        result = premultiply(lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z), center);
     } else if (mode == 10u) {
         float threshold = params[0].x;
         float knee = max(params[0].y, 1e-6);
@@ -196,7 +207,10 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
     } else if (mode == 12u) {
         float scale = params[0].x;
         float4 up = sample_bilinear(aux, uv, aux_size);
-        result = float4(center.rgb + up.rgb * scale, center.a);
+        // Glow outside the shape needs coverage to survive compositing.
+        float3 glow = up.rgb * scale;
+        float cover = clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);
+        result = float4(center.rgb + glow, center.a + cover * (1.0 - center.a));
     } else if (mode == 13u) {
         // params[0] = focus_depth, aperture, max_radius, blades.
         float focus = params[0].x;
@@ -237,7 +251,6 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
                 weight_sum += w;
             }
             result = weight_sum > 1e-6 ? sum / weight_sum : center;
-            result.a = center.a;
         }
     } else if (mode == 14u) {
         // params[0] = shutter, samples. aux RG = velocity, px/frame.
@@ -252,7 +265,6 @@ void cs_main(DirectSpatial<float4> dst, Interpolated<float4> src,
             sum += sample_bilinear(src, sample_uv, src_size);
         }
         result = sum / float(samples);
-        result.a = center.a;
     }
     dst[id.xy] = result;
 }

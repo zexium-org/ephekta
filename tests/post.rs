@@ -5,7 +5,11 @@
 mod common;
 
 use common::gpu;
-use ephekta::{Effect, Ephekta, FrameDesc, Output, ToneMap};
+use ephekta::ngpu::api::{
+    Device, Queue, Texture, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat,
+    TextureKind,
+};
+use ephekta::{Effect, Ephekta, FrameDesc, Output, Plane, ToneMap};
 
 fn desc(size: [u32; 2]) -> FrameDesc {
     FrameDesc::new(size)
@@ -13,12 +17,43 @@ fn desc(size: [u32; 2]) -> FrameDesc {
         .with_tone_map(ToneMap::None)
 }
 
-/// Render an empty (black) frame with one effect; also used as a smoke
+fn black(device: &Device, queue: &Queue) -> Texture {
+    let texture = device
+        .create_texture(&TextureDesc {
+            label: Some("black"),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Rgba8Unorm,
+            kind: TextureKind::DirectInterpolated,
+            flags: TextureFlags::COPY_DST,
+            mip_levels: 1,
+        })
+        .expect("texture");
+    let data: Vec<u8> = [0, 0, 0, 255].repeat(64 * 64);
+    let layout = TextureDataLayout {
+        mip_level: 0,
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 64,
+    };
+    queue
+        .write_texture(&texture, &data, &layout)
+        .expect("upload");
+    texture
+}
+
+/// Render an opaque black frame with one effect; also used as a smoke
 /// test that every effect encodes and submits.
 fn render(effect: Effect) -> Option<Vec<[f32; 4]>> {
     let (device, queue) = gpu()?;
     let fx = Ephekta::new(&device, &queue).expect("ephekta");
     let mut frame = fx.begin(desc([64, 64])).expect("begin");
+    // Color operations skip clear pixels, so start from opaque black.
+    let black = black(&device, &queue);
+    frame
+        .planes(&[Plane::new(black, 0.0)], None)
+        .expect("planes");
     frame.effect(effect).expect("effect");
     let out = frame.finish().expect("finish");
     Some(out.read_pixels(&fx).expect("readback"))

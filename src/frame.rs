@@ -3,6 +3,7 @@ use crate::{
     Blend, ChromaSiting, ColorMeta, Effect, Ephekta, Error, FrameDesc, FrameStats, ImportedFrame,
     ImportedTexture, Instance, LayerRecord, LayerSource, Matrix, Primaries, Result, ScratchBuffer,
     Shape, TaaOptions, Transfer, Transform, UpscaleOptions, VideoFormat, geometry, lighting,
+    planes::PlaneScene,
 };
 use ngpu::api::Texture;
 use std::cell::RefCell;
@@ -17,6 +18,7 @@ pub enum FrameOp {
     Instances(geometry::InstanceBatch),
     Effect(Effect),
     Lighting(lighting::LightingScene),
+    Planes(Box<PlaneScene>),
     Taa(TaaOptions),
     Upscale(UpscaleOptions),
 }
@@ -29,7 +31,7 @@ impl FrameOp {
             Self::Layer(_) => Pass::Composite,
             Self::Instances(_) => Pass::Geometry,
             Self::Effect(_) => Pass::Post,
-            Self::Lighting(_) => Pass::Lighting,
+            Self::Lighting(_) | Self::Planes(_) => Pass::Lighting,
             Self::Taa(_) => Pass::Temporal,
             Self::Upscale(_) => Pass::Upscale,
         }

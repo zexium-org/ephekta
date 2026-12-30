@@ -36,6 +36,8 @@ pub fn blend(dst: [f32; 4], src: [f32; 4], mode: Blend, opacity: f32) -> [f32; 4
         }
         Blend::Lighten => d.max(s),
         Blend::Darken => d.min(s),
+        Blend::Difference => (d - s).abs(),
+        Blend::Exclusion => (2.0 * d).mul_add(-s, d + s),
     };
     let out_a = dst[3].mul_add(1.0 - a, a);
     let [dr, dg, db, _] = dst;

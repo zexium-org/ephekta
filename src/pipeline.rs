@@ -26,11 +26,12 @@ pub enum PipelineKind {
     LightShadeRt,
     Temporal,
     Planar,
+    Planes,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    pub(crate) const COUNT: usize = 18;
+    pub(crate) const COUNT: usize = 19;
 
     pub(crate) fn create(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -116,6 +117,11 @@ impl PipelineKind {
                 "ephekta-planar",
                 include_str!("shader/planar.slang"),
             ),
+            Self::Planes => pipeline(
+                device,
+                "ephekta-planes",
+                include_str!("shader/planes.slang"),
+            ),
         }
     }
 }
@@ -159,6 +165,7 @@ pub struct PipelineCacheInner {
     pub(crate) light_shade_rt: Option<ComputePipeline>,
     pub(crate) temporal: Option<ComputePipeline>,
     pub(crate) planar: Option<ComputePipeline>,
+    pub(crate) planes: Option<ComputePipeline>,
     pub(crate) created: usize,
 }
 
@@ -185,6 +192,7 @@ impl PipelineCache {
                 light_shade_rt: None,
                 temporal: None,
                 planar: None,
+                planes: None,
                 created: 0,
             })),
         }
@@ -240,6 +248,7 @@ impl PipelineCache {
             light_shade_rt,
             temporal,
             planar,
+            planes,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -261,6 +270,7 @@ impl PipelineCache {
             PipelineKind::LightShadeRt => light_shade_rt,
             PipelineKind::Temporal => temporal,
             PipelineKind::Planar => planar,
+            PipelineKind::Planes => planes,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());

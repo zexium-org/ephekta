@@ -6,7 +6,7 @@ import ngpu_std;
 // range: 0=limited, 1=full; transfer: 0=linear, 1=BT709, 2=sRGB, 3=PQ, 4=HLG
 // primaries: 0=BT601, 1=BT709, 2=BT2020, 3=sRGB; working: 0=709, 1=2020
 // blend: 0=normal 1=add 2=screen 3=multiply 4=overlay 5=lighten 6=darken
-//        7=alpha mask 8=luma mask
+//        7=alpha mask 8=luma mask 9=difference 10=exclusion
 // Layer parameters arrive in a params buffer, not push-constant user
 // words: 26 words exceed ngpu's 8-word user slot limit.
 // params: [width, height, src_width, src_height, mode, matrix, range,
@@ -114,6 +114,8 @@ float blend_channel(float d, float s, uint blend) {
     }
     if (blend == 5u) { return max(d, s); }
     if (blend == 6u) { return min(d, s); }
+    if (blend == 9u) { return abs(d - s); }
+    if (blend == 10u) { return d + s - 2.0 * d * s; }
     return s;
 }
 

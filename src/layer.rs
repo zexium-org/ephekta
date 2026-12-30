@@ -17,6 +17,10 @@ pub enum Blend {
     AlphaMask,
     /// Multiply destination alpha by source luma.
     LumaMask,
+    /// Absolute difference of source and destination.
+    Difference,
+    /// Difference with lower contrast.
+    Exclusion,
 }
 
 impl Blend {
@@ -31,6 +35,8 @@ impl Blend {
             Self::Darken => 6,
             Self::AlphaMask => 7,
             Self::LumaMask => 8,
+            Self::Difference => 9,
+            Self::Exclusion => 10,
         }
     }
 }
