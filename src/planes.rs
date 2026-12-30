@@ -85,7 +85,7 @@ impl Plane {
     }
 
     /// `slots` are the bindless slots of the image and, for a solid
-    /// plane, of its depth, vertices and nodes.
+    /// plane, of its depth, geometry and nodes.
     #[expect(clippy::cast_precision_loss)]
     fn pack(&self, image: u32, surface: Option<[u32; 4]>) -> [[f32; 4]; 5] {
         let ([row_x, row_y], offset) = self.velocity;
@@ -97,8 +97,8 @@ impl Plane {
             surface.map_or([image as f32, -1.0, 0.0, 0.0], |[depth, ..]| {
                 [image as f32, depth as f32, 0.0, 0.0]
             }),
-            surface.map_or([0.0; 4], |[_, source, vertices, nodes]| {
-                [source as f32, vertices as f32, nodes as f32, 0.0]
+            surface.map_or([0.0; 4], |[_, source, geometry, nodes]| {
+                [source as f32, geometry as f32, nodes as f32, 0.0]
             }),
         ]
     }
@@ -205,7 +205,7 @@ impl Frame<'_> {
                     Ok([
                         slot(&surface.depth)?,
                         slot(&surface.mesh.image)?,
-                        buffer_slot(&surface.mesh.vertices)?,
+                        buffer_slot(&surface.mesh.geometry)?,
                         buffer_slot(&surface.mesh.nodes)?,
                     ])
                 })
@@ -291,7 +291,7 @@ impl Frame<'_> {
                 uses.extend([
                     ResourceUse::texture(&surface.depth, read),
                     ResourceUse::texture(&surface.mesh.image, read),
-                    ResourceUse::buffer(&surface.mesh.vertices, Access::READ),
+                    ResourceUse::buffer(&surface.mesh.geometry, Access::READ),
                     ResourceUse::buffer(&surface.mesh.nodes, Access::READ),
                 ]);
             }

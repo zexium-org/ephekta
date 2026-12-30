@@ -24,6 +24,8 @@ pub struct Ephekta {
     /// used it has completed, so a host `write_buffer` into it can never
     /// race GPU reads from an in-flight frame.
     pub(crate) scratch_pool: RefCell<Vec<ScratchBuffer>>,
+    /// Histogram pyramid of [`Ephekta::extrude`], rewritten by every call.
+    pub(crate) mesh_heap: RefCell<Option<Buffer>>,
 }
 
 /// One pooled scratch buffer and the last submission that read it.
@@ -109,6 +111,7 @@ impl Ephekta {
             history: RefCell::new(None),
             taa_history: RefCell::new(None),
             scratch_pool: RefCell::new(Vec::new()),
+            mesh_heap: RefCell::new(None),
         }
     }
 

@@ -7,11 +7,14 @@ import ngpu_std;
 // hierarchy needs no sort.
 //
 // heap: node n has children 2n and 2n + 1; leaves start at side * side.
-// vertices: 2 float4 per vertex,
-//   (screen x * w, screen y * w, depth w, side shade; negative on the caps),
-//   homogeneous so that a rasterizer clips what passes behind the eye,
-//   (image pixel.xy, opacity, 0).
-//   Slots [0, SEGMENTS * 6) are walls, the last 12 the two caps.
+// geometry: float4 records; positions are (screen x * w, screen y * w, depth w),
+//   homogeneous so that a rasterizer clips what passes behind the eye.
+//   [0]      (extrusion from the back face to the front face, opacity)
+//   [1..=4]  (corner of the back face, 0), in CORNER order
+//   [5 + j*3] wall segment j: (end 0 on the back face, color pixel 0 x),
+//             (end 1 on the back face, color pixel 0 y),
+//             (color pixel 1, shade, 0)
+//   A wall's front edge is its back edge plus the extrusion.
 // nodes: (min, max) per node, node 1 is the root, leaf j = SEGMENTS + j
 //   bounds wall segment j.
 // params: mvp columns[4], rows[3], [width, height, half_depth, threshold],
@@ -68,25 +71,21 @@ float4 project(BufRO<float4> params, float2 pixel, float z) {
     return float4(screen, clip.w, 0.0);
 }
 
-void store(Scattered<float4> vertices, uint index, float4 position, float shade,
-           float2 pixel, float opacity) {
-    vertices[index * 2u] = float4(position.xyz, shade);
-    vertices[index * 2u + 1u] = float4(pixel, opacity, 0.0);
+// The front face as an offset from the back face; it is the same everywhere.
+float3 extrusion_of(BufRO<float4> params) {
+    return project(params, float2(0.0), params[7].z).xyz
+         - project(params, float2(0.0), -params[7].z).xyz;
 }
 
-void emit_caps(BufRO<float4> params, Scattered<float4> vertices) {
-    static const float2 QUAD[6] = {
-        float2(0, 0), float2(1, 0), float2(1, 1), float2(0, 0), float2(1, 1), float2(0, 1)
-    };
-    for (uint v = 0u; v < 12u; v++) {
-        float2 pixel = QUAD[v % 6u] * params[7].xy;
-        float z = v < 6u ? params[7].z : -params[7].z;
-        store(vertices, SEGMENTS * 6u + v, project(params, pixel, z), -1.0, pixel, params[9].y);
+void emit_header(BufRO<float4> params, Scattered<float4> geometry) {
+    geometry[0] = float4(extrusion_of(params), params[9].y);
+    for (uint k = 0u; k < 4u; k++) {
+        geometry[1u + k] = float4(project(params, CORNER[k] * params[7].xy, -params[7].z).xyz, 0.0);
     }
 }
 
 // Writes wall segment `slot` of `cell` and returns its bounds.
-void emit_wall(Interpolated<float4> image, BufRO<float4> params, Scattered<float4> vertices,
+void emit_wall(Interpolated<float4> image, BufRO<float4> params, Scattered<float4> geometry,
                uint slot, uint2 cell, uint which, out float3 low, out float3 high) {
     float alpha[4];
     uint bits = corner_bits(image, params, cell, alpha);
@@ -106,25 +105,28 @@ void emit_wall(Interpolated<float4> image, BufRO<float4> params, Scattered<float
     float2 along = normalize(ends[1] - ends[0] + 1e-6);
     float2 normal = float2(along.y, -along.x);
     float shade = params[9].x * (0.7 + 0.3 * abs(dot(normal, float2(0.6, 0.8))));
-    static const uint PICK[6] = { 0u, 1u, 1u, 0u, 1u, 0u };
-    static const float SIDE[6] = { -1.0, -1.0, 1.0, -1.0, 1.0, 1.0 };
+    float3 back[2];
+    for (uint e = 0u; e < 2u; e++) {
+        back[e] = project(params, ends[e], -params[7].z).xyz;
+    }
+    uint record = 5u + slot * 3u;
+    geometry[record] = float4(back[0], inner[0].x);
+    geometry[record + 1u] = float4(back[1], inner[0].y);
+    geometry[record + 2u] = float4(inner[1], shade, 0.0);
+    float3 extrusion = extrusion_of(params);
     low = float3(EMPTY);
     high = float3(-EMPTY);
-    // Rays skip a wall that reaches behind the eye.
-    bool bounded = true;
-    for (uint v = 0u; v < 6u; v++) {
-        float4 position = project(params, ends[PICK[v]], SIDE[v] * params[7].z);
-        store(vertices, slot * 6u + v, position, shade, inner[PICK[v]], params[9].y);
-        bounded = bounded && position.z > 1.0;
-        if (bounded) {
-            float3 point = float3(position.xy / position.z, position.z);
-            low = min(low, point);
-            high = max(high, point);
+    for (uint v = 0u; v < 4u; v++) {
+        float3 position = back[v % 2u] + (v < 2u ? float3(0.0) : extrusion);
+        // Rays skip a wall that reaches behind the eye.
+        if (position.z <= 1.0) {
+            low = float3(EMPTY);
+            high = float3(-EMPTY);
+            return;
         }
-    }
-    if (!bounded) {
-        low = float3(EMPTY);
-        high = float3(-EMPTY);
+        float3 point = float3(position.xy / position.z, position.z);
+        low = min(low, point);
+        high = max(high, point);
     }
 }
 
@@ -133,7 +135,7 @@ void emit_wall(Interpolated<float4> image, BufRO<float4> params, Scattered<float
 [ngpu_compute]
 [numthreads(64, 1, 1)]
 void cs_main(Interpolated<float4> image, BufRO<float4> params, Scattered<uint> heap,
-             Scattered<float4> vertices, Scattered<float4> nodes,
+             Scattered<float4> geometry, Scattered<float4> nodes,
              uint mode, uint first, ThreadId id) {
     uint side = uint(params[8].w);
     uint leaves = side * side;
@@ -156,7 +158,7 @@ void cs_main(Interpolated<float4> image, BufRO<float4> params, Scattered<uint> h
         heap[node] = heap[node * 2u] + heap[node * 2u + 1u];
     } else if (mode == 2u) {
         if (i >= SEGMENTS) { return; }
-        if (i == 0u) { emit_caps(params, vertices); }
+        if (i == 0u) { emit_header(params, geometry); }
         float3 low = float3(EMPTY);
         float3 high = float3(-EMPTY);
         if (i < heap[1]) {
@@ -172,10 +174,11 @@ void cs_main(Interpolated<float4> image, BufRO<float4> params, Scattered<uint> h
             }
             uint leaf = node - leaves;
             uint2 cell = uint2(even_bits(leaf), even_bits(leaf >> 1u));
-            emit_wall(image, params, vertices, i, cell, rank, low, high);
+            emit_wall(image, params, geometry, i, cell, rank, low, high);
         } else {
-            for (uint v = 0u; v < 6u; v++) {
-                store(vertices, i * 6u + v, float4(0.0), 0.0, float2(0.0), 0.0);
+            // All zero draws triangles without area.
+            for (uint k = 0u; k < 3u; k++) {
+                geometry[5u + i * 3u + k] = float4(0.0);
             }
         }
         nodes[(SEGMENTS + i) * 2u] = float4(low, 0.0);

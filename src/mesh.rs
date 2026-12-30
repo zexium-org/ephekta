@@ -2,7 +2,7 @@
 //!
 //! [`crate::Ephekta::extrude`] builds the side walls with marching
 //! squares and a BVH over them, without reading anything back. The
-//! caller rasterizes [`Mesh::vertices`] for primary visibility and
+//! caller rasterizes [`Mesh::geometry`] for primary visibility and
 //! hands the mesh to [`crate::Plane::surface`] so that shadow and
 //! reflection rays hit it.
 
@@ -16,8 +16,8 @@ use crate::{Ephekta, Error, PipelineKind, Result};
 const SEGMENTS: u32 = 1 << 17;
 /// Pixels per marching squares cell.
 const CELL: u32 = 2;
-/// Lane pairs per vertex, see `shader/mesh.slang`.
-const VERTEX_BYTES: u64 = 32;
+/// `float4` records of [`Mesh::geometry`].
+const RECORDS: u64 = 5 + SEGMENTS as u64 * 3;
 
 /// What to extrude.
 #[derive(Clone)]
@@ -39,31 +39,25 @@ pub struct Extrusion {
     pub opacity: f32,
 }
 
-/// An extruded mesh: vertex positions are screen pixels times view
-/// depth, and the view depth.
+/// An extruded mesh. Screen positions are homogeneous,
+/// `(x * w, y * w, w)` for screen pixel `(x, y)` at view depth `w`, so a
+/// rasterizer clips them.
 #[derive(Clone)]
 pub struct Mesh {
     pub(crate) image: Texture,
-    pub(crate) vertices: Buffer,
+    pub(crate) geometry: Buffer,
     pub(crate) nodes: Buffer,
-    heap: Buffer,
-    /// Cells along one side of the square Morton grid.
-    side: u32,
 }
 
 impl Mesh {
-    /// Vertices of the triangle list in [`Self::vertices`]; unused
-    /// ones form degenerate triangles.
+    /// Vertices of the triangle list the walls and the two faces expand
+    /// to; unused walls form degenerate triangles.
     pub const VERTEX_COUNT: u32 = SEGMENTS * 6 + 12;
 
-    /// Two `float4` per vertex: `(x * w, y * w, w, shade)` for screen
-    /// pixel `(x, y)` at view depth `w`, homogeneous so a rasterizer
-    /// clips it; the shade is negative on the textured front and back
-    /// faces. Then
-    /// `(image x, image y, opacity, 0)`.
+    /// `float4` records a vertex shader expands, see `shader/mesh.slang`.
     #[must_use]
-    pub const fn vertices(&self) -> &Buffer {
-        &self.vertices
+    pub const fn geometry(&self) -> &Buffer {
+        &self.geometry
     }
 
     /// The image the mesh was extruded from.
@@ -82,6 +76,18 @@ impl Ephekta {
             element_stride: Some(stride),
             flags: BufferFlags::COPY_DST,
         })?)
+    }
+
+    /// The pyramid is only needed while building, so meshes share it.
+    fn mesh_heap(&self, leaves: u32) -> Result<Buffer> {
+        let bytes = u64::from(leaves) * 8;
+        let mut slot = self.mesh_heap.borrow_mut();
+        if let Some(heap) = slot.as_ref().filter(|heap| heap.size() >= bytes) {
+            return Ok(heap.clone());
+        }
+        Ok(slot
+            .insert(self.mesh_buffer("ephekta-mesh-heap", bytes, 4)?)
+            .clone())
     }
 
     /// Extrude `spec` into a mesh, reusing the buffers of `reuse`.
@@ -109,23 +115,18 @@ impl Ephekta {
             .checked_mul(side)
             .ok_or(Error::InvalidLayer("image too large to extrude"))?;
 
-        let mesh = match reuse.filter(|mesh| mesh.side == side) {
+        let mesh = match reuse {
             Some(mesh) => Mesh {
                 image: spec.image.clone(),
                 ..mesh
             },
             None => Mesh {
                 image: spec.image.clone(),
-                vertices: self.mesh_buffer(
-                    "ephekta-mesh-vertices",
-                    u64::from(Mesh::VERTEX_COUNT) * VERTEX_BYTES,
-                    16,
-                )?,
+                geometry: self.mesh_buffer("ephekta-mesh-geometry", RECORDS * 16, 16)?,
                 nodes: self.mesh_buffer("ephekta-mesh-nodes", u64::from(SEGMENTS) * 64, 16)?,
-                heap: self.mesh_buffer("ephekta-mesh-heap", u64::from(leaves) * 8, 4)?,
-                side,
             },
         };
+        let heap = self.mesh_heap(leaves)?;
 
         let [m0, m1, m2] = spec.rows;
         #[expect(clippy::cast_precision_loss)]
@@ -150,10 +151,9 @@ impl Ephekta {
             params
                 .bindless_id(ResourceAccess::Read)
                 .ok_or_else(missing)?,
-            mesh.heap
-                .bindless_id(ResourceAccess::Write)
+            heap.bindless_id(ResourceAccess::Write)
                 .ok_or_else(missing)?,
-            mesh.vertices
+            mesh.geometry
                 .bindless_id(ResourceAccess::Write)
                 .ok_or_else(missing)?,
             mesh.nodes
@@ -170,8 +170,8 @@ impl Ephekta {
             pass.declare_uses(&[
                 ResourceUse::texture(&spec.image, Access::READ | Access::SAMPLED),
                 ResourceUse::buffer(&params, Access::READ),
-                ResourceUse::buffer(&mesh.heap, both),
-                ResourceUse::buffer(&mesh.vertices, both),
+                ResourceUse::buffer(&heap, both),
+                ResourceUse::buffer(&mesh.geometry, both),
                 ResourceUse::buffer(&mesh.nodes, both),
             ]);
             pass.dispatch_workgroups(threads.div_ceil(64), 1, 1);

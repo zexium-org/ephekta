@@ -85,22 +85,18 @@ void take(Scene scene, uint i, float t, float2 pixel, float shade, float opacity
     hit.color = texel;
 }
 
-StorageBuffer<float4> vertices_of(Scene scene, uint i) {
+StorageBuffer<float4> geometry_of(Scene scene, uint i) {
     return ngpu_scattered<float4>(
         NonUniformResourceIndex(uint(scene.planes[i * 5u + 4u].y)));
 }
 
-// Nearest point of wall triangle `first..first + 3` inside (min_t, hit.t).
-// Vertices are homogeneous; a bounded leaf has all of them before the eye.
-void hit_wall(Scene scene, uint i, uint first, float3 point, float3 dir,
-              float min_t, inout Hit hit) {
-    StorageBuffer<float4> vertices = vertices_of(scene, i);
+// Nearest point of a wall triangle inside (min_t, hit.t). Positions are
+// homogeneous; a bounded leaf has all of them before the eye.
+void hit_wall(Scene scene, uint i, float3 h[3], float2 pixel[3], float shade, float opacity,
+              float3 point, float3 dir, float min_t, inout Hit hit) {
     float3 corner[3];
-    float2 pixel[3];
     for (uint k = 0u; k < 3u; k++) {
-        float4 h = vertices[(first + k) * 2u];
-        corner[k] = float3(h.xy / h.z, h.z);
-        pixel[k] = vertices[(first + k) * 2u + 1u].xy;
+        corner[k] = float3(h[k].xy / h[k].z, h[k].z);
     }
     float3 edge1 = corner[1] - corner[0];
     float3 edge2 = corner[2] - corner[0];
@@ -115,17 +111,37 @@ void hit_wall(Scene scene, uint i, uint first, float3 point, float3 dir,
     float t = dot(edge2, q) / determinant;
     if (t <= min_t || t >= hit.t) { return; }
     take(scene, i, t, pixel[0] * (1.0 - u - v) + pixel[1] * u + pixel[2] * v,
-         vertices[first * 2u].w, vertices[first * 2u + 1u].z, hit);
+         shade, opacity, hit);
+}
+
+// Both triangles of wall segment `segment`, see `mesh.slang`.
+void hit_segment(Scene scene, uint i, uint segment, float3 point, float3 dir,
+                 float min_t, inout Hit hit) {
+    StorageBuffer<float4> geometry = geometry_of(scene, i);
+    float4 header = geometry[0];
+    uint record = 5u + segment * 3u;
+    float4 a = geometry[record];
+    float4 b = geometry[record + 1u];
+    float4 c = geometry[record + 2u];
+    float3 front[2] = { a.xyz + header.xyz, b.xyz + header.xyz };
+    float2 first = float2(a.w, b.w);
+    float3 lower[3] = { a.xyz, b.xyz, front[1] };
+    float2 lower_pixel[3] = { first, c.xy, c.xy };
+    hit_wall(scene, i, lower, lower_pixel, c.z, header.w, point, dir, min_t, hit);
+    float3 upper[3] = { a.xyz, front[1], front[0] };
+    float2 upper_pixel[3] = { first, c.xy, first };
+    hit_wall(scene, i, upper, upper_pixel, c.z, header.w, point, dir, min_t, hit);
 }
 
 // A cap is a parallelogram in homogeneous coordinates, where the ray is a
 // parabola: solving there stays exact under perspective.
-void hit_cap(Scene scene, uint i, uint first, float3 point, float3 dir,
+void hit_cap(Scene scene, uint i, uint cap, float3 point, float3 dir,
              float min_t, inout Hit hit) {
-    StorageBuffer<float4> vertices = vertices_of(scene, i);
-    float3 origin = vertices[first * 2u].xyz;
-    float3 across = vertices[(first + 1u) * 2u].xyz - origin;
-    float3 down = vertices[(first + 5u) * 2u].xyz - origin;
+    StorageBuffer<float4> geometry = geometry_of(scene, i);
+    float3 back = geometry[1].xyz;
+    float3 origin = back + (cap == 0u ? geometry[0].xyz : float3(0.0));
+    float3 across = geometry[2].xyz - back;
+    float3 down = geometry[4].xyz - back;
     float3 normal = cross(across, down);
     float3 h0 = float3(point.xy * point.z, point.z) - origin;
     float3 h1 = float3(point.xy * dir.z + dir.xy * point.z, dir.z);
@@ -187,7 +203,7 @@ Hit intersect(Scene scene, uint i, float3 point, float3 dir, float min_t, float 
         return hit;
     }
     for (uint cap = 0u; cap < 2u; cap++) {
-        hit_cap(scene, i, SEGMENTS * 6u + cap * 6u, point, dir, min_t, hit);
+        hit_cap(scene, i, cap, point, dir, min_t, hit);
     }
     StorageBuffer<float4> nodes = ngpu_scattered<float4>(
         NonUniformResourceIndex(uint(scene.planes[i * 5u + 4u].z)));
@@ -203,9 +219,7 @@ Hit intersect(Scene scene, uint i, float3 point, float3 dir, float min_t, float 
         uint node = stack[--pending];
         if (!hit_box(nodes, node, point, inverse, min_t, hit.t)) { continue; }
         if (node >= SEGMENTS) {
-            uint first = (node - SEGMENTS) * 6u;
-            hit_wall(scene, i, first, point, dir, min_t, hit);
-            hit_wall(scene, i, first + 3u, point, dir, min_t, hit);
+            hit_segment(scene, i, node - SEGMENTS, point, dir, min_t, hit);
         } else {
             stack[pending++] = node * 2u;
             stack[pending++] = node * 2u + 1u;
