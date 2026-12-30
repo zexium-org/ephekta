@@ -10,13 +10,22 @@
 use ngpu::api::{Access, ResourceAccess, ResourceUse, Texture};
 
 use crate::graph::Pass;
-use crate::{Blend, Error, Frame, FrameOp, Light, PipelineKind, Result, SharedTexture};
+use crate::{Blend, Error, Frame, FrameOp, Light, Mesh, PipelineKind, Result, SharedTexture};
 
 /// Largest number of planes one pass composites.
 pub const MAX_PLANES: usize = 128;
 
 /// Depth written where no solid plane covers a pixel.
 pub const FAR_DEPTH: f32 = 60_000.0;
+
+/// Solid geometry of a plane, in place of the flat sheet.
+#[derive(Clone)]
+pub struct Surface {
+    /// What rays toward other planes hit.
+    pub mesh: Mesh,
+    /// Frame-sized depth of the visible surface per pixel (R).
+    pub depth: Texture,
+}
 
 /// One image in the scene.
 #[derive(Clone)]
@@ -34,6 +43,8 @@ pub struct Plane {
     pub emissive: f32,
     /// Mirror reflection weight in `0..=1`.
     pub reflectivity: f32,
+    /// Makes the plane solid; `depth` and `slope` are then unused.
+    pub surface: Option<Surface>,
 }
 
 impl Plane {
@@ -47,6 +58,7 @@ impl Plane {
             velocity: ([[0.0; 2]; 2], [0.0; 2]),
             emissive: 0.0,
             reflectivity: 0.0,
+            surface: None,
         }
     }
 
@@ -59,7 +71,12 @@ impl Plane {
             .chain(&matrix_y)
             .chain(&self.velocity.1)
             .all(|v| v.is_finite());
-        if !finite || [self.image.width(), self.image.height()] != size {
+        let frame_sized = |texture: &Texture| [texture.width(), texture.height()] == size;
+        let fits = frame_sized(&self.image)
+            && self.surface.as_ref().is_none_or(|surface| {
+                frame_sized(&surface.depth) && frame_sized(&surface.mesh.image)
+            });
+        if !finite || !fits {
             return Err(Error::InvalidLayer(
                 "planes need finite values and the frame size",
             ));
@@ -67,16 +84,22 @@ impl Plane {
         Ok(())
     }
 
-    /// `slot` is the bindless slot of the image.
+    /// `slots` are the bindless slots of the image and, for a solid
+    /// plane, of its depth, vertices and nodes.
     #[expect(clippy::cast_precision_loss)]
-    const fn pack(&self, slot: u32) -> [[f32; 4]; 4] {
+    fn pack(&self, image: u32, surface: Option<[u32; 4]>) -> [[f32; 4]; 5] {
         let ([row_x, row_y], offset) = self.velocity;
         let blend = self.blend.code() as f32;
         [
             [self.depth, self.slope[0], self.slope[1], blend],
             [row_x[0], row_x[1], row_y[0], row_y[1]],
             [offset[0], offset[1], self.emissive, self.reflectivity],
-            [slot as f32, 0.0, 0.0, 0.0],
+            surface.map_or([image as f32, -1.0, 0.0, 0.0], |[depth, ..]| {
+                [image as f32, depth as f32, 0.0, 0.0]
+            }),
+            surface.map_or([0.0; 4], |[_, source, vertices, nodes]| {
+                [source as f32, vertices as f32, nodes as f32, 0.0]
+            }),
         ]
     }
 }
@@ -162,6 +185,36 @@ impl Frame<'_> {
         Ok(buffers)
     }
 
+    /// The plane buffer of `planes.slang`.
+    fn plane_lanes(planes: &[Plane]) -> Result<Vec<[f32; 4]>> {
+        let mut lanes: Vec<[f32; 4]> = Vec::with_capacity(planes.len() * 5);
+        let slot = |texture: &Texture| {
+            texture
+                .bindless_id(ResourceAccess::Read, 0)
+                .map(ngpu::api::BindlessId::get)
+                .ok_or(Error::MissingBindlessId("plane"))
+        };
+        let buffer_slot = |buffer: &ngpu::api::Buffer| {
+            Self::buffer_id(buffer, ResourceAccess::Read, "mesh").map(ngpu::api::BindlessId::get)
+        };
+        for plane in planes {
+            let surface = plane
+                .surface
+                .as_ref()
+                .map(|surface| -> Result<[u32; 4]> {
+                    Ok([
+                        slot(&surface.depth)?,
+                        slot(&surface.mesh.image)?,
+                        buffer_slot(&surface.mesh.vertices)?,
+                        buffer_slot(&surface.mesh.nodes)?,
+                    ])
+                })
+                .transpose()?;
+            lanes.extend(plane.pack(slot(&plane.image)?, surface));
+        }
+        Ok(lanes)
+    }
+
     pub(crate) fn encode_planes(
         &self,
         encoder: &mut ngpu::api::CommandEncoder,
@@ -177,14 +230,7 @@ impl Frame<'_> {
         // The shader reads each image through its raw slot, which skips
         // ngpu's lease validation. The slots stay valid because `scene`
         // owns the images until the frame is submitted.
-        let mut lanes: Vec<[f32; 4]> = Vec::with_capacity(scene.planes.len() * 4);
-        for plane in &scene.planes {
-            let id = plane
-                .image
-                .bindless_id(ResourceAccess::Read, 0)
-                .ok_or(Error::MissingBindlessId("plane"))?;
-            lanes.extend(plane.pack(id.get()));
-        }
+        let lanes = Self::plane_lanes(&scene.planes)?;
         let lighting = scene.lighting.as_ref();
         let light_lanes: Vec<[f32; 4]> = lighting
             .iter()
@@ -238,12 +284,18 @@ impl Frame<'_> {
             ResourceUse::buffer(&lights_buf, Access::READ),
             ResourceUse::buffer(&params_buf, Access::READ),
         ];
-        uses.extend(
-            scene
-                .planes
-                .iter()
-                .map(|plane| ResourceUse::texture(&plane.image, Access::READ | Access::SAMPLED)),
-        );
+        for plane in &scene.planes {
+            let read = Access::READ | Access::SAMPLED;
+            uses.push(ResourceUse::texture(&plane.image, read));
+            if let Some(surface) = &plane.surface {
+                uses.extend([
+                    ResourceUse::texture(&surface.depth, read),
+                    ResourceUse::texture(&surface.mesh.image, read),
+                    ResourceUse::buffer(&surface.mesh.vertices, Access::READ),
+                    ResourceUse::buffer(&surface.mesh.nodes, Access::READ),
+                ]);
+            }
+        }
         pass.declare_uses(&uses);
         self.note_dispatch(groups_x, groups_y, 1);
         pass.dispatch_workgroups(groups_x, groups_y, 1);

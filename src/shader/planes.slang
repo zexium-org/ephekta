@@ -3,17 +3,21 @@ import ngpu_std;
 // Ray-traced compositing of depth planes. Each plane is a frame-sized
 // premultiplied image lying on
 // z = depth + slope . (pixel - frame center); smaller z is nearer.
-// Plane = 4 float4 lanes, light = 3 (as lighting.rs packs them):
+// Plane = 5 float4 lanes, light = 3 (as lighting.rs packs them):
 //   0: depth, slope.x, slope.y, blend
 //   1: velocity matrix (row major 2x2)
 //   2: velocity offset.xy, emissive, reflectivity
-//   3: image slot
+//   3: image slot, depth slot (negative on flat planes)
+//   4: mesh image slot, vertex slot, node slot
+// A plane with a depth slot is solid: its visible surface is that depth
+// and rays hit its mesh (mesh.slang) instead of a flat sheet.
 // params: [width, height, plane_count, light_count],
 //         [unused, shadow_samples, emissive_samples, lit],
 //         [ambient.rgb, far]
 
 static const uint MAX_PLANES = 128u;
 static const float EMPTY = 1e30;
+static const uint SEGMENTS = 131072u;
 
 struct Scene {
     BufRO<float4> planes;
@@ -22,24 +26,192 @@ struct Scene {
     uint count;
 };
 
+bool is_solid(Scene scene, uint i) { return scene.planes[i * 5u + 3u].y >= 0.0; }
+
+Texture2D<float4> image_of(float slot) {
+    return ngpu_interpolated<float4>(NonUniformResourceIndex(uint(slot)));
+}
+
 float plane_depth(Scene scene, uint i, float2 pixel) {
-    float4 lane = scene.planes[i * 4u];
+    if (is_solid(scene, i)) {
+        int2 p = clamp(int2(pixel), int2(0), int2(scene.size) - 1);
+        return image_of(scene.planes[i * 5u + 3u].y).Load(int3(p, 0)).r;
+    }
+    float4 lane = scene.planes[i * 5u];
     return lane.x + dot(lane.yz, pixel - float2(scene.size) * 0.5);
 }
 
-float4 texel_at(Scene scene, uint i, int2 p) {
+float4 texel_of(Scene scene, float slot, int2 p) {
     if (any(p < int2(0, 0)) || any(p >= int2(scene.size))) { return float4(0.0); }
-    uint slot = uint(scene.planes[i * 4u + 3u].x);
-    Texture2D<float4> image = ngpu_interpolated<float4>(NonUniformResourceIndex(slot));
-    return image.Load(int3(p, 0));
+    return image_of(slot).Load(int3(p, 0));
 }
 
-// Distance along `dir` from `point` to plane `i`; negative when missed.
-float hit_distance(Scene scene, uint i, float3 point, float3 dir) {
-    float2 slope = scene.planes[i * 4u].yz;
-    float denominator = dir.z - dot(slope, dir.xy);
-    if (abs(denominator) < 1e-6) { return -1.0; }
-    return (plane_depth(scene, i, point.xy) - point.z) / denominator;
+float4 texel_at(Scene scene, uint i, int2 p) {
+    return texel_of(scene, scene.planes[i * 5u + 3u].x, p);
+}
+
+// Depth change per pixel of the surface seen at `pixel`.
+float2 slope_at(Scene scene, uint i, float2 pixel) {
+    if (!is_solid(scene, i)) { return scene.planes[i * 5u].yz; }
+    float here = plane_depth(scene, i, pixel);
+    float2 slope = float2(0.0);
+    for (uint axis = 0u; axis < 2u; axis++) {
+        float2 step = axis == 0u ? float2(1.0, 0.0) : float2(0.0, 1.0);
+        bool ahead = texel_at(scene, i, int2(pixel + step)).a > 0.0;
+        float2 other = ahead ? pixel + step : pixel - step;
+        if (texel_at(scene, i, int2(other)).a > 0.0) {
+            slope[axis] = (plane_depth(scene, i, other) - here) * (ahead ? 1.0 : -1.0);
+        }
+    }
+    return slope;
+}
+
+struct Hit {
+    float t;
+    // Premultiplied.
+    float4 color;
+};
+
+// Takes the surface at (t, image pixel) if something is there.
+void take(Scene scene, uint i, float t, float2 pixel, float shade, float opacity,
+          inout Hit hit) {
+    float4 texel = texel_of(scene, scene.planes[i * 5u + 4u].x, int2(pixel));
+    if (shade >= 0.0) {
+        float3 base = texel.a > 0.0 ? texel.rgb / texel.a : texel.rgb;
+        texel = float4(base * shade, 1.0) * opacity;
+    }
+    if (texel.a <= 0.0) { return; }
+    hit.t = t;
+    hit.color = texel;
+}
+
+StorageBuffer<float4> vertices_of(Scene scene, uint i) {
+    return ngpu_scattered<float4>(
+        NonUniformResourceIndex(uint(scene.planes[i * 5u + 4u].y)));
+}
+
+// Nearest point of wall triangle `first..first + 3` inside (min_t, hit.t).
+// Vertices are homogeneous; a bounded leaf has all of them before the eye.
+void hit_wall(Scene scene, uint i, uint first, float3 point, float3 dir,
+              float min_t, inout Hit hit) {
+    StorageBuffer<float4> vertices = vertices_of(scene, i);
+    float3 corner[3];
+    float2 pixel[3];
+    for (uint k = 0u; k < 3u; k++) {
+        float4 h = vertices[(first + k) * 2u];
+        corner[k] = float3(h.xy / h.z, h.z);
+        pixel[k] = vertices[(first + k) * 2u + 1u].xy;
+    }
+    float3 edge1 = corner[1] - corner[0];
+    float3 edge2 = corner[2] - corner[0];
+    float3 p = cross(dir, edge2);
+    float determinant = dot(edge1, p);
+    if (abs(determinant) < 1e-9) { return; }
+    float3 from = point - corner[0];
+    float u = dot(from, p) / determinant;
+    float3 q = cross(from, edge1);
+    float v = dot(dir, q) / determinant;
+    if (u < 0.0 || v < 0.0 || u + v > 1.0) { return; }
+    float t = dot(edge2, q) / determinant;
+    if (t <= min_t || t >= hit.t) { return; }
+    take(scene, i, t, pixel[0] * (1.0 - u - v) + pixel[1] * u + pixel[2] * v,
+         vertices[first * 2u].w, vertices[first * 2u + 1u].z, hit);
+}
+
+// A cap is a parallelogram in homogeneous coordinates, where the ray is a
+// parabola: solving there stays exact under perspective.
+void hit_cap(Scene scene, uint i, uint first, float3 point, float3 dir,
+             float min_t, inout Hit hit) {
+    StorageBuffer<float4> vertices = vertices_of(scene, i);
+    float3 origin = vertices[first * 2u].xyz;
+    float3 across = vertices[(first + 1u) * 2u].xyz - origin;
+    float3 down = vertices[(first + 5u) * 2u].xyz - origin;
+    float3 normal = cross(across, down);
+    float3 h0 = float3(point.xy * point.z, point.z) - origin;
+    float3 h1 = float3(point.xy * dir.z + dir.xy * point.z, dir.z);
+    float3 h2 = float3(dir.xy * dir.z, 0.0);
+    float a = dot(normal, h2);
+    float b = dot(normal, h1);
+    float c = dot(normal, h0);
+    float roots[2] = { -1.0, -1.0 };
+    float discriminant = b * b - 4.0 * a * c;
+    if (discriminant >= 0.0) {
+        // The form that keeps precision as `a` approaches zero.
+        float q = -0.5 * (b + (b < 0.0 ? -1.0 : 1.0) * sqrt(discriminant));
+        if (q != 0.0) { roots[0] = c / q; }
+        if (a != 0.0) { roots[1] = q / a; }
+    }
+    float aa = dot(across, across);
+    float ab = dot(across, down);
+    float bb = dot(down, down);
+    float area = aa * bb - ab * ab;
+    for (uint r = 0u; r < 2u; r++) {
+        float t = roots[r];
+        if (t <= min_t || t >= hit.t || area <= 0.0 || point.z + dir.z * t <= 0.0) { continue; }
+        float3 at = h0 + h1 * t + h2 * t * t;
+        float u = (dot(at, across) * bb - dot(at, down) * ab) / area;
+        float v = (dot(at, down) * aa - dot(at, across) * ab) / area;
+        if (u < 0.0 || v < 0.0 || u > 1.0 || v > 1.0) { continue; }
+        take(scene, i, t, float2(u, v) * float2(scene.size), -1.0, 1.0, hit);
+    }
+}
+
+bool hit_box(StorageBuffer<float4> nodes, uint node, float3 point, float3 inverse,
+             float min_t, float max_t) {
+    float3 low = nodes[node * 2u].xyz;
+    float3 high = nodes[node * 2u + 1u].xyz;
+    if (low.x > high.x) { return false; }
+    float3 t0 = (low - point) * inverse;
+    float3 t1 = (high - point) * inverse;
+    float3 near = min(t0, t1);
+    float3 far = max(t0, t1);
+    float enter = max(max(near.x, near.y), max(near.z, min_t));
+    float leave = min(min(far.x, far.y), min(far.z, max_t));
+    return enter <= leave;
+}
+
+// Nearest hit on plane `i` inside (min_t, max_t); `t = max_t` when missed.
+Hit intersect(Scene scene, uint i, float3 point, float3 dir, float min_t, float max_t) {
+    Hit hit = { max_t, float4(0.0) };
+    if (!is_solid(scene, i)) {
+        float2 slope = scene.planes[i * 5u].yz;
+        float denominator = dir.z - dot(slope, dir.xy);
+        if (abs(denominator) < 1e-6) { return hit; }
+        float t = (plane_depth(scene, i, point.xy) - point.z) / denominator;
+        if (t <= min_t || t >= max_t) { return hit; }
+        float4 texel = texel_at(scene, i, int2(point.xy + dir.xy * t));
+        if (texel.a > 0.0 || any(texel.rgb > float3(0.0))) {
+            hit.t = t;
+            hit.color = texel;
+        }
+        return hit;
+    }
+    for (uint cap = 0u; cap < 2u; cap++) {
+        hit_cap(scene, i, SEGMENTS * 6u + cap * 6u, point, dir, min_t, hit);
+    }
+    StorageBuffer<float4> nodes = ngpu_scattered<float4>(
+        NonUniformResourceIndex(uint(scene.planes[i * 5u + 4u].z)));
+    float3 safe = float3(abs(dir.x) < 1e-9 ? 1e-9 : dir.x,
+                         abs(dir.y) < 1e-9 ? 1e-9 : dir.y,
+                         abs(dir.z) < 1e-9 ? 1e-9 : dir.z);
+    float3 inverse = 1.0 / safe;
+    // One pending sibling per level of the 18-level hierarchy.
+    uint stack[20];
+    stack[0] = 1u;
+    uint pending = 1u;
+    while (pending > 0u) {
+        uint node = stack[--pending];
+        if (!hit_box(nodes, node, point, inverse, min_t, hit.t)) { continue; }
+        if (node >= SEGMENTS) {
+            uint first = (node - SEGMENTS) * 6u;
+            hit_wall(scene, i, first, point, dir, min_t, hit);
+            hit_wall(scene, i, first + 3u, point, dir, min_t, hit);
+        } else {
+            stack[pending++] = node * 2u;
+            stack[pending++] = node * 2u + 1u;
+        }
+    }
+    return hit;
 }
 
 float transmittance(Scene scene, uint self_index, float3 point, float3 dir,
@@ -47,9 +219,7 @@ float transmittance(Scene scene, uint self_index, float3 point, float3 dir,
     float visible = 1.0;
     for (uint i = 0u; i < scene.count; i++) {
         if (i == self_index) { continue; }
-        float t = hit_distance(scene, i, point, dir);
-        if (t <= 0.5 || t >= max_dist) { continue; }
-        visible *= 1.0 - texel_at(scene, i, int2(point.xy + dir.xy * t)).a;
+        visible *= 1.0 - intersect(scene, i, point, dir, 0.5, max_dist).color.a;
     }
     return visible;
 }
@@ -61,21 +231,16 @@ float3 trace(Scene scene, uint self_index, float3 point, float3 dir,
     float visible = 1.0;
     float last = 0.5;
     for (uint step = 0u; step < scene.count; step++) {
-        float best = EMPTY;
-        uint hit = 0u;
+        Hit best = { EMPTY, float4(0.0) };
         for (uint i = 0u; i < scene.count; i++) {
             if (i == self_index) { continue; }
-            float t = hit_distance(scene, i, point, dir);
-            if (t > last && t < best) {
-                best = t;
-                hit = i;
-            }
+            Hit hit = intersect(scene, i, point, dir, last, best.t);
+            if (hit.t < best.t) { best = hit; }
         }
-        if (best >= EMPTY) { break; }
-        float4 texel = texel_at(scene, hit, int2(point.xy + dir.xy * best));
-        color += texel.rgb * visible;
-        visible *= 1.0 - texel.a;
-        last = best;
+        if (best.t >= EMPTY) { break; }
+        color += best.color.rgb * visible;
+        visible *= 1.0 - best.color.a;
+        last = best.t;
     }
     return color + miss * visible;
 }
@@ -122,7 +287,7 @@ float3 emitted_light(Scene scene, uint self_index, float3 point, float3 normal,
                      uint samples) {
     float3 sum = float3(0.0);
     for (uint i = 0u; i < scene.count; i++) {
-        float emissive = scene.planes[i * 4u + 2u].z;
+        float emissive = scene.planes[i * 5u + 2u].z;
         if (i == self_index || emissive <= 0.0) { continue; }
         float area = float(scene.size.x) * float(scene.size.y) / float(samples);
         for (uint s = 0u; s < samples; s++) {
@@ -199,10 +364,10 @@ void cs_main(DirectSpatial<float4> color_out, DirectSpatial<float4> depth_out,
         float4 texel = texel_at(scene, i, int2(id.xy));
         float a = clamp(texel.a, 0.0, 1.0);
         float3 source = a > 0.0 ? texel.rgb / a : texel.rgb;
-        float4 surface = planes[i * 4u + 2u];
+        float4 surface = planes[i * 5u + 2u];
         if (lit) {
             float3 point = float3(pixel, depths[n]);
-            float3 normal = normalize(float3(planes[i * 4u].yz, -1.0));
+            float3 normal = normalize(float3(slope_at(scene, i, pixel), -1.0));
             float3 light = ambient
                 + direct_light(scene, i, point, normal, light_count, shadow_samples)
                 + emitted_light(scene, i, point, normal, emissive_samples);
@@ -213,7 +378,7 @@ void cs_main(DirectSpatial<float4> color_out, DirectSpatial<float4> depth_out,
                               clamp(surface.w, 0.0, 1.0));
             }
         }
-        uint blend = uint(planes[i * 4u].w);
+        uint blend = uint(planes[i * 5u].w);
         float3 under = alpha > 0.0 ? rgb / alpha : float3(0.0);
         float3 mixed = float3(blend_channel(under.r, source.r, blend),
                               blend_channel(under.g, source.g, blend),
@@ -222,7 +387,7 @@ void cs_main(DirectSpatial<float4> color_out, DirectSpatial<float4> depth_out,
         rgb = blended * a + rgb * (1.0 - a);
         alpha = a + alpha * (1.0 - a);
         if (a > 0.5) {
-            float4 matrix = planes[i * 4u + 1u];
+            float4 matrix = planes[i * 5u + 1u];
             velocity = float2(dot(matrix.xy, pixel), dot(matrix.zw, pixel)) + surface.xy;
             depth = depths[n];
         }

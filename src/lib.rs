@@ -61,6 +61,7 @@ mod graph;
 pub mod import;
 mod layer;
 pub mod lighting;
+pub mod mesh;
 mod output;
 mod pipeline;
 pub mod planes;
@@ -76,6 +77,7 @@ pub use color::{
 pub use geometry::{Instance, Shape};
 pub use import::{ImportedFrame, ImportedTexture};
 pub use lighting::{Light, LightingOptions, LitQuad, ShadowMode};
+pub use mesh::{Extrusion, Mesh};
 /// The ngpu this crate was built against, re-exported so callers
 /// name identical types. Tracks ngpu latest main; see crate docs.
 pub use ngpu;
@@ -83,7 +85,7 @@ pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
 pub use ngpu::api::{
     DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle, SubmissionIndex,
 };
-pub use planes::{FAR_DEPTH, MAX_PLANES, Plane, PlaneBuffers, PlaneLighting};
+pub use planes::{FAR_DEPTH, MAX_PLANES, Plane, PlaneBuffers, PlaneLighting, Surface};
 pub use post::Effect;
 pub use temporal::{TaaOptions, UpscaleOptions};
 
