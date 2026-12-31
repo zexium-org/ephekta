@@ -8,11 +8,16 @@ src/shader/cv.slang are rewrites in Slang/Rust for ephekta's texture
 types; the BT.601 luma weights, half-pixel bilinear sampling
 convention, 1-4-6-4-1 Gaussian pyramid kernel with reflect-101
 edges, FAST segment test, Harris corner response,
-non-maximum suppression rule, and pyramidal Lucas-Kanade
-tracker follow the kornia-imgproc reference implementation.
-The CV sources also include src/cv/detect.rs, src/cv/track.rs,
-src/cv/reference.rs, src/shader/cv_nms.slang, and
-src/shader/cv_lk.slang.
+non-maximum suppression rule, pyramidal Lucas-Kanade
+tracker, warp/remap sampling rules, separable/box/Gaussian/
+bilateral/median filter kernels, and morphological
+structuring elements follow the kornia-imgproc reference
+implementation. The CV sources also include
+src/cv/detect.rs, src/cv/track.rs, src/cv/warp.rs,
+src/cv/filter.rs, src/cv/reference.rs,
+src/cv/reference/transform.rs, src/shader/cv_nms.slang,
+src/shader/cv_lk.slang, src/shader/cv_warp.slang, and
+src/shader/cv_filter.slang.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

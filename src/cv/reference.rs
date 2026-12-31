@@ -9,6 +9,13 @@
 //! Apache License, Version 2.0; see `NOTICE` in the repository
 //! root.
 
+mod transform;
+
+pub use transform::{
+    bilateral_filter, box_blur, dilate, erode, gaussian_blur, median_blur, morph_close, morph_open,
+    remap, separable_filter, warp_affine, warp_perspective,
+};
+
 use super::{DetectParams, KeyPoint};
 
 /// BT.601 luma of row-major RGBA pixels.

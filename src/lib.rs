@@ -15,7 +15,8 @@
 //! with analytic or ray-query shadows, SVGF denoising, and hybrid
 //! GI (see [`lighting`]); TAA and spatial upscale (see
 //! [`temporal`]); CV kernels (gray, resize, pyramid,
-//! FAST/Harris detection, Lucas-Kanade tracking) (see [`cv`]).
+//! FAST/Harris detection, Lucas-Kanade tracking, warp/remap,
+//! spatial filters, morphology) (see [`cv`]).
 //! Operations recorded on a [`Frame`] execute in
 //! recording order. See [`crate::reference`] for the CPU mirror of
 //! the math.
