@@ -85,8 +85,8 @@ void take(Scene scene, uint i, float t, float2 pixel, float shade, float opacity
     hit.color = texel;
 }
 
-StorageBuffer<float4> geometry_of(Scene scene, uint i) {
-    return ngpu_scattered<float4>(
+BufRO<float4> geometry_of(Scene scene, uint i) {
+    return ngpu_buf_ro<float4>(
         NonUniformResourceIndex(uint(scene.planes[i * 5u + 4u].y)));
 }
 
@@ -117,7 +117,7 @@ void hit_wall(Scene scene, uint i, float3 h[3], float2 pixel[3], float shade, fl
 // Both triangles of wall segment `segment`, see `mesh.slang`.
 void hit_segment(Scene scene, uint i, uint segment, float3 point, float3 dir,
                  float min_t, inout Hit hit) {
-    StorageBuffer<float4> geometry = geometry_of(scene, i);
+    BufRO<float4> geometry = geometry_of(scene, i);
     float4 header = geometry[0];
     uint record = 5u + segment * 3u;
     float4 a = geometry[record];
@@ -137,7 +137,7 @@ void hit_segment(Scene scene, uint i, uint segment, float3 point, float3 dir,
 // parabola: solving there stays exact under perspective.
 void hit_cap(Scene scene, uint i, uint cap, float3 point, float3 dir,
              float min_t, inout Hit hit) {
-    StorageBuffer<float4> geometry = geometry_of(scene, i);
+    BufRO<float4> geometry = geometry_of(scene, i);
     float3 back = geometry[1].xyz;
     float3 origin = back + (cap == 0u ? geometry[0].xyz : float3(0.0));
     float3 across = geometry[2].xyz - back;
@@ -172,7 +172,7 @@ void hit_cap(Scene scene, uint i, uint cap, float3 point, float3 dir,
     }
 }
 
-bool hit_box(StorageBuffer<float4> nodes, uint node, float3 point, float3 inverse,
+bool hit_box(BufRO<float4> nodes, uint node, float3 point, float3 inverse,
              float min_t, float max_t) {
     float3 low = nodes[node * 2u].xyz;
     float3 high = nodes[node * 2u + 1u].xyz;
@@ -205,7 +205,7 @@ Hit intersect(Scene scene, uint i, float3 point, float3 dir, float min_t, float 
     for (uint cap = 0u; cap < 2u; cap++) {
         hit_cap(scene, i, cap, point, dir, min_t, hit);
     }
-    StorageBuffer<float4> nodes = ngpu_scattered<float4>(
+    BufRO<float4> nodes = ngpu_buf_ro<float4>(
         NonUniformResourceIndex(uint(scene.planes[i * 5u + 4u].z)));
     float3 safe = float3(abs(dir.x) < 1e-9 ? 1e-9 : dir.x,
                          abs(dir.y) < 1e-9 ? 1e-9 : dir.y,
