@@ -3,11 +3,13 @@
 //! Gray conversion, bilinear resize, and Gaussian pyramid
 //! generation (slice 1); FAST and Harris corner response maps
 //! with non-maximum suppression and top-k point selection
-//! (slice 2), all over ngpu textures.
+//! (slice 2); pyramidal Lucas-Kanade point tracking (slice 3),
+//! all over ngpu textures.
 //!
 //! Nothing is read back to the CPU except through the explicit
 //! [`GrayImage::read_pixels`] verification path and the point
-//! list of [`Ephekta::cv_detect_points`], so the zero-copy
+//! lists of [`Ephekta::cv_detect_points`] and
+//! [`Ephekta::cv_track_points`], so the zero-copy
 //! property of the compositing pipeline is preserved.
 //!
 //! Algorithms adapted from kornia-rs
@@ -15,20 +17,23 @@
 //! Apache License, Version 2.0. The kernels are rewritten in Slang
 //! for ephekta's texture types; the BT.601 luma weights, half-pixel
 //! bilinear sampling, the 1-4-6-4-1 pyramid kernel with
-//! reflect-101 edges, the FAST segment test, and the Harris
-//! response follow the kornia-imgproc reference. See `NOTICE`
+//! reflect-101 edges, the FAST segment test, the Harris
+//! response, and the pyramidal Lucas-Kanade tracker follow the
+//! kornia-imgproc reference. See `NOTICE`
 //! in the repository root.
 //!
 //! Gray images are single-channel `R32Float` textures. Response
 //! operations submit on the context queue and return immediately;
 //! later work on the same queue is ordered after them, exactly
-//! like [`crate::Frame::finish`]. Detection submits and waits,
-//! because the point list is its result.
+//! like [`crate::Frame::finish`]. Detection and tracking submit
+//! and wait, because the point list is their result.
 
 mod detect;
 pub mod reference;
+mod track;
 
 pub use detect::{DetectParams, KeyPoint};
+pub use track::{TrackParams, TrackedPoint};
 
 use std::time::Duration;
 
