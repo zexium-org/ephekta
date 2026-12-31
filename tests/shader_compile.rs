@@ -112,6 +112,7 @@ fn shaders() -> Vec<(&'static str, String)> {
         ),
         ("planar", include_str!("../src/shader/planar.slang").into()),
         ("planes", include_str!("../src/shader/planes.slang").into()),
+        ("cv", include_str!("../src/shader/cv.slang").into()),
     ]
 }
 

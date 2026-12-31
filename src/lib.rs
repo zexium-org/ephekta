@@ -14,7 +14,8 @@
 //! depth of field, and motion blur (see [`post::Effect`]); lighting
 //! with analytic or ray-query shadows, SVGF denoising, and hybrid
 //! GI (see [`lighting`]); TAA and spatial upscale (see
-//! [`temporal`]). Operations recorded on a [`Frame`] execute in
+//! [`temporal`]); CV foundation kernels (gray, resize, pyramid)
+//! for tracking (see [`cv`]). Operations recorded on a [`Frame`] execute in
 //! recording order. See [`crate::reference`] for the CPU mirror of
 //! the math.
 //!
@@ -48,6 +49,7 @@
 //! ephekta was built against.
 
 mod color;
+pub mod cv;
 mod desc;
 mod engine;
 mod frame;
