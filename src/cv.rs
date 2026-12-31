@@ -10,14 +10,17 @@
 //! dense TSDF integration/raycasting (slice 5); histogram
 //! counting/equalization, CLAHE, and Canny edge detection
 //! (slice 6); SIFT scale-space detection, description, and
-//! brute-force matching (slice 7), all over ngpu textures.
+//! brute-force matching (slice 7); integral image,
+//! Euclidean distance transform, and connected-component
+//! labeling (slice 8), all over ngpu textures.
 //!
 //! Nothing is read back to the CPU except through the explicit
 //! [`GrayImage::read_pixels`] verification path and the point
 //! lists of [`Ephekta::cv_detect_points`] and
 //! [`Ephekta::cv_track_points`] and the counts of
 //! [`Ephekta::cv_histogram`] and the keypoints/descriptors
-//! of [`Ephekta::cv_sift_detect_and_compute`], so the zero-copy
+//! of [`Ephekta::cv_sift_detect_and_compute`] and the labels
+//! of [`Ephekta::cv_connected_components`], so the zero-copy
 //! property of the compositing pipeline is preserved.
 //!
 //! Algorithms adapted from kornia-rs
@@ -41,7 +44,11 @@
 //! histogram, descriptor voting/clamping, and matcher ratio
 //! test follow kornia-imgproc's `features::sift`, with the
 //! first octave at input resolution and contrast in gray
-//! units. See `NOTICE`
+//! units; the integral table, the separable parabolic
+//! distance transform, and the label-equivalence labeling
+//! follow kornia-imgproc's `integral`,
+//! `distance_transform`, and `connected_components`
+//! modules. See `NOTICE`
 //! in the repository root.
 //!
 //! Gray images are single-channel `R32Float` textures. Response
@@ -58,6 +65,7 @@ mod detect;
 mod enhance;
 mod filter;
 pub mod reference;
+mod region;
 mod sift;
 mod track;
 mod tsdf;
@@ -66,6 +74,7 @@ mod warp;
 pub use depth::DepthIntrinsics;
 pub use detect::{DetectParams, KeyPoint};
 pub use filter::MorphShape;
+pub use region::{ConnectedComponents, Connectivity};
 pub use sift::{
     SIFT_DESCRIPTOR_LEN, SiftFeatures, SiftKeypoint, SiftMatch, SiftOctave, SiftParams, SiftPyramid,
 };

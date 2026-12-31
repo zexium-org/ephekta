@@ -152,6 +152,10 @@ fn cv_shaders() -> Vec<(&'static str, String)> {
             "cv_sift_match",
             include_str!("../src/shader/cv_sift_match.slang").into(),
         ),
+        (
+            "cv_region",
+            include_str!("../src/shader/cv_region.slang").into(),
+        ),
     ]
 }
 

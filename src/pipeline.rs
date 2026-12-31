@@ -39,11 +39,12 @@ pub enum PipelineKind {
     CvCanny,
     CvSift,
     CvSiftMatch,
+    CvRegion,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    pub(crate) const COUNT: usize = 31;
+    pub(crate) const COUNT: usize = 32;
 
     fn create_cv(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -92,6 +93,11 @@ impl PipelineKind {
                 device,
                 "ephekta-cv-sift-match",
                 include_str!("shader/cv_sift_match.slang"),
+            ),
+            Self::CvRegion => pipeline(
+                device,
+                "ephekta-cv-region",
+                include_str!("shader/cv_region.slang"),
             ),
             // `Cv`, and only called from the CV arm of `create`.
             _ => pipeline(device, "ephekta-cv", include_str!("shader/cv.slang")),
@@ -202,7 +208,8 @@ impl PipelineKind {
             | Self::CvHist
             | Self::CvCanny
             | Self::CvSift
-            | Self::CvSiftMatch => self.create_cv(device),
+            | Self::CvSiftMatch
+            | Self::CvRegion => self.create_cv(device),
         }
     }
 }
@@ -259,6 +266,7 @@ pub struct PipelineCacheInner {
     pub(crate) cv_canny: Option<ComputePipeline>,
     pub(crate) cv_sift: Option<ComputePipeline>,
     pub(crate) cv_sift_match: Option<ComputePipeline>,
+    pub(crate) cv_region: Option<ComputePipeline>,
     pub(crate) created: usize,
 }
 
@@ -298,6 +306,7 @@ impl PipelineCache {
                 cv_canny: None,
                 cv_sift: None,
                 cv_sift_match: None,
+                cv_region: None,
                 created: 0,
             })),
         }
@@ -366,6 +375,7 @@ impl PipelineCache {
             cv_canny,
             cv_sift,
             cv_sift_match,
+            cv_region,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -400,6 +410,7 @@ impl PipelineCache {
             PipelineKind::CvCanny => cv_canny,
             PipelineKind::CvSift => cv_sift,
             PipelineKind::CvSiftMatch => cv_sift_match,
+            PipelineKind::CvRegion => cv_region,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());
