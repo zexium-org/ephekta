@@ -33,11 +33,13 @@ pub enum PipelineKind {
     CvLk,
     CvWarp,
     CvFilter,
+    CvDepth,
+    CvTsdf,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    pub(crate) const COUNT: usize = 25;
+    pub(crate) const COUNT: usize = 27;
 
     fn create_cv(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -56,6 +58,16 @@ impl PipelineKind {
                 device,
                 "ephekta-cv-filter",
                 include_str!("shader/cv_filter.slang"),
+            ),
+            Self::CvDepth => pipeline(
+                device,
+                "ephekta-cv-depth",
+                include_str!("shader/cv_depth.slang"),
+            ),
+            Self::CvTsdf => pipeline(
+                device,
+                "ephekta-cv-tsdf",
+                include_str!("shader/cv_tsdf.slang"),
             ),
             // `Cv`, and only called from the CV arm of `create`.
             _ => pipeline(device, "ephekta-cv", include_str!("shader/cv.slang")),
@@ -152,9 +164,13 @@ impl PipelineKind {
                 include_str!("shader/planes.slang"),
             ),
             Self::Mesh => pipeline(device, "ephekta-mesh", include_str!("shader/mesh.slang")),
-            Self::Cv | Self::CvNms | Self::CvLk | Self::CvWarp | Self::CvFilter => {
-                self.create_cv(device)
-            }
+            Self::Cv
+            | Self::CvNms
+            | Self::CvLk
+            | Self::CvWarp
+            | Self::CvFilter
+            | Self::CvDepth
+            | Self::CvTsdf => self.create_cv(device),
         }
     }
 }
@@ -205,6 +221,8 @@ pub struct PipelineCacheInner {
     pub(crate) cv_lk: Option<ComputePipeline>,
     pub(crate) cv_warp: Option<ComputePipeline>,
     pub(crate) cv_filter: Option<ComputePipeline>,
+    pub(crate) cv_depth: Option<ComputePipeline>,
+    pub(crate) cv_tsdf: Option<ComputePipeline>,
     pub(crate) created: usize,
 }
 
@@ -238,6 +256,8 @@ impl PipelineCache {
                 cv_lk: None,
                 cv_warp: None,
                 cv_filter: None,
+                cv_depth: None,
+                cv_tsdf: None,
                 created: 0,
             })),
         }
@@ -300,6 +320,8 @@ impl PipelineCache {
             cv_lk,
             cv_warp,
             cv_filter,
+            cv_depth,
+            cv_tsdf,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -328,6 +350,8 @@ impl PipelineCache {
             PipelineKind::CvLk => cv_lk,
             PipelineKind::CvWarp => cv_warp,
             PipelineKind::CvFilter => cv_filter,
+            PipelineKind::CvDepth => cv_depth,
+            PipelineKind::CvTsdf => cv_tsdf,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());

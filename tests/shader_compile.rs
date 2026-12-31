@@ -128,6 +128,14 @@ fn cv_shaders() -> Vec<(&'static str, String)> {
             "cv_filter",
             include_str!("../src/shader/cv_filter.slang").into(),
         ),
+        (
+            "cv_depth",
+            include_str!("../src/shader/cv_depth.slang").into(),
+        ),
+        (
+            "cv_tsdf",
+            include_str!("../src/shader/cv_tsdf.slang").into(),
+        ),
     ]
 }
 

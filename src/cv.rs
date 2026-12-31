@@ -6,7 +6,9 @@
 //! (slice 2); pyramidal Lucas-Kanade point tracking (slice 3);
 //! affine/perspective warp, remap, separable/box/Gaussian/
 //! bilateral/median filters, and morphological dilate/erode/
-//! open/close (slice 4), all over ngpu textures.
+//! open/close (slice 4); depth flying-pixel removal and
+//! dense TSDF integration/raycasting (slice 5), all over
+//! ngpu textures.
 //!
 //! Nothing is read back to the CPU except through the explicit
 //! [`GrayImage::read_pixels`] verification path and the point
@@ -22,7 +24,11 @@
 //! reflect-101 edges, the FAST segment test, the Harris
 //! response, the pyramidal Lucas-Kanade tracker, the warp and
 //! remap sampling rules, the filter kernels, and the
-//! structuring elements follow the kornia-imgproc reference.
+//! structuring elements follow the kornia-imgproc reference;
+//! the depth validity/flying-pixel rules and the TSDF
+//! projective-distance, truncation, running-mean, ray-march,
+//! and trilinear-gradient normal math follow kornia-imgproc
+//! and kornia-3d.
 //! See `NOTICE`
 //! in the repository root.
 //!
@@ -32,15 +38,19 @@
 //! like [`crate::Frame::finish`]. Detection and tracking submit
 //! and wait, because the point list is their result.
 
+mod depth;
 mod detect;
 mod filter;
 pub mod reference;
 mod track;
+mod tsdf;
 mod warp;
 
+pub use depth::DepthIntrinsics;
 pub use detect::{DetectParams, KeyPoint};
 pub use filter::MorphShape;
 pub use track::{TrackParams, TrackedPoint};
+pub use tsdf::{RaycastMaps, RaycastParams, TsdfVolume};
 pub use warp::{BorderMode, Interpolation};
 
 use std::time::Duration;
