@@ -29,11 +29,12 @@ pub enum PipelineKind {
     Planes,
     Mesh,
     Cv,
+    CvNms,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    pub(crate) const COUNT: usize = 21;
+    pub(crate) const COUNT: usize = 22;
 
     pub(crate) fn create(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -126,6 +127,11 @@ impl PipelineKind {
             ),
             Self::Mesh => pipeline(device, "ephekta-mesh", include_str!("shader/mesh.slang")),
             Self::Cv => pipeline(device, "ephekta-cv", include_str!("shader/cv.slang")),
+            Self::CvNms => pipeline(
+                device,
+                "ephekta-cv-nms",
+                include_str!("shader/cv_nms.slang"),
+            ),
         }
     }
 }
@@ -172,6 +178,7 @@ pub struct PipelineCacheInner {
     pub(crate) planes: Option<ComputePipeline>,
     pub(crate) mesh: Option<ComputePipeline>,
     pub(crate) cv: Option<ComputePipeline>,
+    pub(crate) cv_nms: Option<ComputePipeline>,
     pub(crate) created: usize,
 }
 
@@ -201,6 +208,7 @@ impl PipelineCache {
                 planes: None,
                 mesh: None,
                 cv: None,
+                cv_nms: None,
                 created: 0,
             })),
         }
@@ -259,6 +267,7 @@ impl PipelineCache {
             planes,
             mesh,
             cv,
+            cv_nms,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -283,6 +292,7 @@ impl PipelineCache {
             PipelineKind::Planes => planes,
             PipelineKind::Mesh => mesh,
             PipelineKind::Cv => cv,
+            PipelineKind::CvNms => cv_nms,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());
