@@ -136,6 +136,14 @@ fn cv_shaders() -> Vec<(&'static str, String)> {
             "cv_tsdf",
             include_str!("../src/shader/cv_tsdf.slang").into(),
         ),
+        (
+            "cv_hist",
+            include_str!("../src/shader/cv_hist.slang").into(),
+        ),
+        (
+            "cv_canny",
+            include_str!("../src/shader/cv_canny.slang").into(),
+        ),
     ]
 }
 

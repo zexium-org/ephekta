@@ -7,13 +7,15 @@
 //! affine/perspective warp, remap, separable/box/Gaussian/
 //! bilateral/median filters, and morphological dilate/erode/
 //! open/close (slice 4); depth flying-pixel removal and
-//! dense TSDF integration/raycasting (slice 5), all over
-//! ngpu textures.
+//! dense TSDF integration/raycasting (slice 5); histogram
+//! counting/equalization, CLAHE, and Canny edge detection
+//! (slice 6), all over ngpu textures.
 //!
 //! Nothing is read back to the CPU except through the explicit
 //! [`GrayImage::read_pixels`] verification path and the point
 //! lists of [`Ephekta::cv_detect_points`] and
-//! [`Ephekta::cv_track_points`], so the zero-copy
+//! [`Ephekta::cv_track_points`] and the counts of
+//! [`Ephekta::cv_histogram`], so the zero-copy
 //! property of the compositing pipeline is preserved.
 //!
 //! Algorithms adapted from kornia-rs
@@ -28,18 +30,26 @@
 //! the depth validity/flying-pixel rules and the TSDF
 //! projective-distance, truncation, running-mean, ray-march,
 //! and trilinear-gradient normal math follow kornia-imgproc
-//! and kornia-3d.
+//! and kornia-3d; the histogram binning, equalization LUT,
+//! CLAHE tile padding/clipping/blend, and the integer Canny
+//! pipeline (Sobel, sector NMS, hysteresis) follow
+//! kornia-imgproc's histogram, clahe, and canny modules,
+//! with float gray values quantized to 256 levels first.
 //! See `NOTICE`
 //! in the repository root.
 //!
 //! Gray images are single-channel `R32Float` textures. Response
 //! operations submit on the context queue and return immediately;
 //! later work on the same queue is ordered after them, exactly
-//! like [`crate::Frame::finish`]. Detection and tracking submit
-//! and wait, because the point list is their result.
+//! like [`crate::Frame::finish`]. Detection, tracking, and
+//! histogram counting submit and wait, because the point list
+//! or counts are their result; Canny waits per hysteresis
+//! sweep batch.
 
+mod canny;
 mod depth;
 mod detect;
+mod enhance;
 mod filter;
 pub mod reference;
 mod track;
