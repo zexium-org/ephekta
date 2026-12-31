@@ -37,11 +37,13 @@ pub enum PipelineKind {
     CvTsdf,
     CvHist,
     CvCanny,
+    CvSift,
+    CvSiftMatch,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    pub(crate) const COUNT: usize = 29;
+    pub(crate) const COUNT: usize = 31;
 
     fn create_cv(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -81,11 +83,25 @@ impl PipelineKind {
                 "ephekta-cv-canny",
                 include_str!("shader/cv_canny.slang"),
             ),
+            Self::CvSift => pipeline(
+                device,
+                "ephekta-cv-sift",
+                include_str!("shader/cv_sift.slang"),
+            ),
+            Self::CvSiftMatch => pipeline(
+                device,
+                "ephekta-cv-sift-match",
+                include_str!("shader/cv_sift_match.slang"),
+            ),
             // `Cv`, and only called from the CV arm of `create`.
             _ => pipeline(device, "ephekta-cv", include_str!("shader/cv.slang")),
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match arm per pipeline kind; splitting would scatter the registry"
+    )]
     pub(crate) fn create(self, device: &Device) -> Result<ComputePipeline> {
         match self {
             Self::Clear => pipeline(device, "ephekta-clear", include_str!("shader/clear.slang")),
@@ -184,7 +200,9 @@ impl PipelineKind {
             | Self::CvDepth
             | Self::CvTsdf
             | Self::CvHist
-            | Self::CvCanny => self.create_cv(device),
+            | Self::CvCanny
+            | Self::CvSift
+            | Self::CvSiftMatch => self.create_cv(device),
         }
     }
 }
@@ -239,6 +257,8 @@ pub struct PipelineCacheInner {
     pub(crate) cv_tsdf: Option<ComputePipeline>,
     pub(crate) cv_hist: Option<ComputePipeline>,
     pub(crate) cv_canny: Option<ComputePipeline>,
+    pub(crate) cv_sift: Option<ComputePipeline>,
+    pub(crate) cv_sift_match: Option<ComputePipeline>,
     pub(crate) created: usize,
 }
 
@@ -276,6 +296,8 @@ impl PipelineCache {
                 cv_tsdf: None,
                 cv_hist: None,
                 cv_canny: None,
+                cv_sift: None,
+                cv_sift_match: None,
                 created: 0,
             })),
         }
@@ -342,6 +364,8 @@ impl PipelineCache {
             cv_tsdf,
             cv_hist,
             cv_canny,
+            cv_sift,
+            cv_sift_match,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -374,6 +398,8 @@ impl PipelineCache {
             PipelineKind::CvTsdf => cv_tsdf,
             PipelineKind::CvHist => cv_hist,
             PipelineKind::CvCanny => cv_canny,
+            PipelineKind::CvSift => cv_sift,
+            PipelineKind::CvSiftMatch => cv_sift_match,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());

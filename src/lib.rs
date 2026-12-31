@@ -17,7 +17,7 @@
 //! [`temporal`]); CV kernels (gray, resize, pyramid,
 //! FAST/Harris detection, Lucas-Kanade tracking, warp/remap,
 //! spatial filters, morphology, depth processing, TSDF
-//! fusion, histogram/CLAHE, Canny) (see [`cv`]).
+//! fusion, histogram/CLAHE, Canny, SIFT) (see [`cv`]).
 //! Operations recorded on a [`Frame`] execute in
 //! recording order. See [`crate::reference`] for the CPU mirror of
 //! the math.

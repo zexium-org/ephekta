@@ -144,6 +144,14 @@ fn cv_shaders() -> Vec<(&'static str, String)> {
             "cv_canny",
             include_str!("../src/shader/cv_canny.slang").into(),
         ),
+        (
+            "cv_sift",
+            include_str!("../src/shader/cv_sift.slang").into(),
+        ),
+        (
+            "cv_sift_match",
+            include_str!("../src/shader/cv_sift_match.slang").into(),
+        ),
     ]
 }
 

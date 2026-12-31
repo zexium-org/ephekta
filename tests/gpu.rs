@@ -35,6 +35,9 @@ mod cv_depth_tsdf;
 #[path = "cv_enhance.rs"]
 mod cv_enhance;
 #[cfg(target_os = "linux")]
+#[path = "cv_sift.rs"]
+mod cv_sift;
+#[cfg(target_os = "linux")]
 #[path = "cv_transform.rs"]
 mod cv_transform;
 #[cfg(target_os = "linux")]

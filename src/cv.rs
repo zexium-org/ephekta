@@ -9,13 +9,15 @@
 //! open/close (slice 4); depth flying-pixel removal and
 //! dense TSDF integration/raycasting (slice 5); histogram
 //! counting/equalization, CLAHE, and Canny edge detection
-//! (slice 6), all over ngpu textures.
+//! (slice 6); SIFT scale-space detection, description, and
+//! brute-force matching (slice 7), all over ngpu textures.
 //!
 //! Nothing is read back to the CPU except through the explicit
 //! [`GrayImage::read_pixels`] verification path and the point
 //! lists of [`Ephekta::cv_detect_points`] and
 //! [`Ephekta::cv_track_points`] and the counts of
-//! [`Ephekta::cv_histogram`], so the zero-copy
+//! [`Ephekta::cv_histogram`] and the keypoints/descriptors
+//! of [`Ephekta::cv_sift_detect_and_compute`], so the zero-copy
 //! property of the compositing pipeline is preserved.
 //!
 //! Algorithms adapted from kornia-rs
@@ -34,8 +36,12 @@
 //! CLAHE tile padding/clipping/blend, and the integer Canny
 //! pipeline (Sobel, sector NMS, hysteresis) follow
 //! kornia-imgproc's histogram, clahe, and canny modules,
-//! with float gray values quantized to 256 levels first.
-//! See `NOTICE`
+//! with float gray values quantized to 256 levels first;
+//! the SIFT scale space, extrema refinement, orientation
+//! histogram, descriptor voting/clamping, and matcher ratio
+//! test follow kornia-imgproc's `features::sift`, with the
+//! first octave at input resolution and contrast in gray
+//! units. See `NOTICE`
 //! in the repository root.
 //!
 //! Gray images are single-channel `R32Float` textures. Response
@@ -52,6 +58,7 @@ mod detect;
 mod enhance;
 mod filter;
 pub mod reference;
+mod sift;
 mod track;
 mod tsdf;
 mod warp;
@@ -59,6 +66,9 @@ mod warp;
 pub use depth::DepthIntrinsics;
 pub use detect::{DetectParams, KeyPoint};
 pub use filter::MorphShape;
+pub use sift::{
+    SIFT_DESCRIPTOR_LEN, SiftFeatures, SiftKeypoint, SiftMatch, SiftOctave, SiftParams, SiftPyramid,
+};
 pub use track::{TrackParams, TrackedPoint};
 pub use tsdf::{RaycastMaps, RaycastParams, TsdfVolume};
 pub use warp::{BorderMode, Interpolation};

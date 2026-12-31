@@ -8,12 +8,14 @@
 
 mod depth_tsdf;
 pub(crate) mod enhance;
+mod sift;
 mod transform;
 
 pub use depth_tsdf::{
     TsdfGrid, depth_flying_pixel_mask, depth_invalidate, tsdf_integrate, tsdf_raycast,
 };
 pub use enhance::{canny, clahe, equalize_hist, histogram, quantize_level};
+pub use sift::{SiftOctaveCpu, sift_detect_and_compute, sift_match, sift_pyramid};
 pub use transform::{
     bilateral_filter, box_blur, dilate, erode, gaussian_blur, median_blur, morph_close, morph_open,
     remap, separable_filter, warp_affine, warp_perspective,
