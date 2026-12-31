@@ -34,7 +34,16 @@ src/cv/reference/depth_tsdf.rs, src/cv/reference/enhance.rs,
 src/shader/cv_nms.slang,
 src/shader/cv_lk.slang, src/shader/cv_warp.slang,
 src/shader/cv_filter.slang, src/shader/cv_depth.slang, src/shader/cv_tsdf.slang,
-src/shader/cv_hist.slang, and src/shader/cv_canny.slang.
+src/shader/cv_hist.slang, src/shader/cv_canny.slang,
+src/cv/sift.rs, src/cv/sift/types.rs, src/cv/sift/detect.rs,
+src/cv/sift/matcher.rs, src/cv/reference/sift.rs,
+src/cv/reference/sift/descriptor.rs,
+src/shader/cv_sift.slang, and src/shader/cv_sift_match.slang.
+The SIFT scale-space, extrema refinement, orientation,
+descriptor, and matcher math follows kornia-imgproc's
+features::sift (ephekta's first octave is the input
+resolution and its contrast threshold is in gray units,
+where kornia upsamples 2x and works on 0..255).
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

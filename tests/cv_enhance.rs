@@ -112,6 +112,16 @@ fn reference_enhance_known_values() {
     let clahe_flat = reference::clahe(&flat, [8, 8], 40.0, [4, 4]);
     assert!(clahe_flat.iter().all(|v| (*v - clahe_flat[0]).abs() < 1e-6));
 
+    // CLAHE blend at an exact .5 tie: pixel 260 of the
+    // 67x43 pattern (grid 8x8, clip 40) blends LUT levels
+    // 42 and 33 with weights 17/18 and 1/18, exactly 41.5,
+    // which rounds half-to-even to 42. A float blend lands
+    // 1 ulp below the tie under fma and on it under
+    // mul+add, so this pins the exact integer blend.
+    let pattern = pattern_gray([67, 43]);
+    let blended = reference::clahe(&pattern, [67, 43], 40.0, [8, 8]);
+    assert_close(&blended[260..261], &[42.0 / 255.0], 1e-6);
+
     // Canny: flat image has no edges; a vertical step has an
     // edge column at the step.
     let flat_edges = reference::canny(&flat, [8, 8], 50.0, 150.0, false);
