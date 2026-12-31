@@ -4,8 +4,6 @@
 //! on the Apple Paravirtual device (see `tests/common`); CI
 //! sets `EPHEKTA_REQUIRE_GPU=1`.
 
-use std::time::Duration;
-
 use ephekta::Ephekta;
 use ephekta::cv::reference::{self, TsdfGrid};
 use ephekta::cv::{DepthIntrinsics, GrayImage, RaycastParams};
@@ -134,13 +132,6 @@ fn depth_mask_and_invalidate_match_reference() {
     assert!(fx.cv_depth_flying_pixel_mask(&src, 0.1, -0.1, 4).is_err());
     let small = upload_gray(&fx, &device, &queue, [4, 4], &[1.0; 16]);
     assert!(fx.cv_depth_invalidate(&src, &small).is_err());
-    // The upload/gray work above is fire-and-forget; wait for
-    // it before the device and queue drop. Dropping them with
-    // submissions still in flight crashed DX12/WARP with an
-    // access violation (see the TSDF invalid-parameter test).
-    queue
-        .wait_until_idle_timeout(Duration::from_secs(30))
-        .expect("wait idle");
 }
 
 const IDENTITY: [f32; 12] = [
@@ -315,12 +306,4 @@ fn tsdf_invalid_parameters_are_rejected() {
         )
         .is_err()
     );
-    // Every rejection above is CPU-side, so nothing since the
-    // upload/gray/volume-clear submissions has synchronized.
-    // Wait for that fire-and-forget work before the device
-    // and queue drop: tearing them down with submissions in
-    // flight crashed DX12/WARP with an access violation.
-    queue
-        .wait_until_idle_timeout(Duration::from_secs(30))
-        .expect("wait idle");
 }
