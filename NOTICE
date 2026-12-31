@@ -38,12 +38,23 @@ src/shader/cv_hist.slang, src/shader/cv_canny.slang,
 src/cv/sift.rs, src/cv/sift/types.rs, src/cv/sift/detect.rs,
 src/cv/sift/matcher.rs, src/cv/reference/sift.rs,
 src/cv/reference/sift/descriptor.rs,
-src/shader/cv_sift.slang, and src/shader/cv_sift_match.slang.
+src/shader/cv_sift.slang, src/shader/cv_sift_match.slang,
+src/cv/region.rs, src/cv/reference/region.rs, and
+src/shader/cv_region.slang.
 The SIFT scale-space, extrema refinement, orientation,
 descriptor, and matcher math follows kornia-imgproc's
 features::sift (ephekta's first octave is the input
 resolution and its contrast threshold is in gray units,
-where kornia upsamples 2x and works on 0..255).
+where kornia upsamples 2x and works on 0..255). The
+integral summed-area table and its two-pass addition
+order, the separable Felzenszwalb-Huttenlocher distance
+transform (foreground > 0, 1e10 with no foreground),
+and the label-equivalence connected-component labeling
+with raster-order renumbering follow kornia-imgproc's
+integral, distance_transform, and connected_components
+modules (ephekta's 1D distance passes run in f32 where
+kornia uses f64, and its component count excludes the
+background label).
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

@@ -8,6 +8,7 @@
 
 mod depth_tsdf;
 pub(crate) mod enhance;
+mod region;
 mod sift;
 mod transform;
 
@@ -15,6 +16,7 @@ pub use depth_tsdf::{
     TsdfGrid, depth_flying_pixel_mask, depth_invalidate, tsdf_integrate, tsdf_raycast,
 };
 pub use enhance::{canny, clahe, equalize_hist, histogram, quantize_level};
+pub use region::{connected_components, distance_transform, integral_box_sum, integral_image};
 pub use sift::{SiftOctaveCpu, sift_detect_and_compute, sift_match, sift_pyramid};
 pub use transform::{
     bilateral_filter, box_blur, dilate, erode, gaussian_blur, median_blur, morph_close, morph_open,
