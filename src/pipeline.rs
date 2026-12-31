@@ -31,11 +31,36 @@ pub enum PipelineKind {
     Cv,
     CvNms,
     CvLk,
+    CvWarp,
+    CvFilter,
 }
 
 impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
-    pub(crate) const COUNT: usize = 23;
+    pub(crate) const COUNT: usize = 25;
+
+    fn create_cv(self, device: &Device) -> Result<ComputePipeline> {
+        match self {
+            Self::CvNms => pipeline(
+                device,
+                "ephekta-cv-nms",
+                include_str!("shader/cv_nms.slang"),
+            ),
+            Self::CvLk => pipeline(device, "ephekta-cv-lk", include_str!("shader/cv_lk.slang")),
+            Self::CvWarp => pipeline(
+                device,
+                "ephekta-cv-warp",
+                include_str!("shader/cv_warp.slang"),
+            ),
+            Self::CvFilter => pipeline(
+                device,
+                "ephekta-cv-filter",
+                include_str!("shader/cv_filter.slang"),
+            ),
+            // `Cv`, and only called from the CV arm of `create`.
+            _ => pipeline(device, "ephekta-cv", include_str!("shader/cv.slang")),
+        }
+    }
 
     pub(crate) fn create(self, device: &Device) -> Result<ComputePipeline> {
         match self {
@@ -127,13 +152,9 @@ impl PipelineKind {
                 include_str!("shader/planes.slang"),
             ),
             Self::Mesh => pipeline(device, "ephekta-mesh", include_str!("shader/mesh.slang")),
-            Self::Cv => pipeline(device, "ephekta-cv", include_str!("shader/cv.slang")),
-            Self::CvNms => pipeline(
-                device,
-                "ephekta-cv-nms",
-                include_str!("shader/cv_nms.slang"),
-            ),
-            Self::CvLk => pipeline(device, "ephekta-cv-lk", include_str!("shader/cv_lk.slang")),
+            Self::Cv | Self::CvNms | Self::CvLk | Self::CvWarp | Self::CvFilter => {
+                self.create_cv(device)
+            }
         }
     }
 }
@@ -182,6 +203,8 @@ pub struct PipelineCacheInner {
     pub(crate) cv: Option<ComputePipeline>,
     pub(crate) cv_nms: Option<ComputePipeline>,
     pub(crate) cv_lk: Option<ComputePipeline>,
+    pub(crate) cv_warp: Option<ComputePipeline>,
+    pub(crate) cv_filter: Option<ComputePipeline>,
     pub(crate) created: usize,
 }
 
@@ -213,6 +236,8 @@ impl PipelineCache {
                 cv: None,
                 cv_nms: None,
                 cv_lk: None,
+                cv_warp: None,
+                cv_filter: None,
                 created: 0,
             })),
         }
@@ -273,6 +298,8 @@ impl PipelineCache {
             cv,
             cv_nms,
             cv_lk,
+            cv_warp,
+            cv_filter,
             created,
         } = &mut *guard;
         let slot = match kind {
@@ -299,6 +326,8 @@ impl PipelineCache {
             PipelineKind::Cv => cv,
             PipelineKind::CvNms => cv_nms,
             PipelineKind::CvLk => cv_lk,
+            PipelineKind::CvWarp => cv_warp,
+            PipelineKind::CvFilter => cv_filter,
         };
         if let Some(pipeline) = slot {
             return Ok(pipeline.clone());

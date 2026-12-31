@@ -112,9 +112,22 @@ fn shaders() -> Vec<(&'static str, String)> {
         ),
         ("planar", include_str!("../src/shader/planar.slang").into()),
         ("planes", include_str!("../src/shader/planes.slang").into()),
+    ]
+}
+
+fn cv_shaders() -> Vec<(&'static str, String)> {
+    vec![
         ("cv", include_str!("../src/shader/cv.slang").into()),
         ("cv_nms", include_str!("../src/shader/cv_nms.slang").into()),
         ("cv_lk", include_str!("../src/shader/cv_lk.slang").into()),
+        (
+            "cv_warp",
+            include_str!("../src/shader/cv_warp.slang").into(),
+        ),
+        (
+            "cv_filter",
+            include_str!("../src/shader/cv_filter.slang").into(),
+        ),
     ]
 }
 
@@ -126,7 +139,7 @@ fn all_shaders_compile_as_cs_main() {
     };
     let dir = ngpu_std_search_path();
     let path = dir.to_string_lossy().into_owned();
-    for (name, source) in shaders() {
+    for (name, source) in shaders().into_iter().chain(cv_shaders()) {
         // ngpu defines NGPU_RAY_QUERY when the adapter reports ray-query
         // support; the RT shade shader only compiles with it.
         let defines: &[(&str, &str)] = if name == "light_shade_rt" {

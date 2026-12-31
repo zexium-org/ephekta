@@ -3,8 +3,10 @@
 //! Gray conversion, bilinear resize, and Gaussian pyramid
 //! generation (slice 1); FAST and Harris corner response maps
 //! with non-maximum suppression and top-k point selection
-//! (slice 2); pyramidal Lucas-Kanade point tracking (slice 3),
-//! all over ngpu textures.
+//! (slice 2); pyramidal Lucas-Kanade point tracking (slice 3);
+//! affine/perspective warp, remap, separable/box/Gaussian/
+//! bilateral/median filters, and morphological dilate/erode/
+//! open/close (slice 4), all over ngpu textures.
 //!
 //! Nothing is read back to the CPU except through the explicit
 //! [`GrayImage::read_pixels`] verification path and the point
@@ -18,8 +20,10 @@
 //! for ephekta's texture types; the BT.601 luma weights, half-pixel
 //! bilinear sampling, the 1-4-6-4-1 pyramid kernel with
 //! reflect-101 edges, the FAST segment test, the Harris
-//! response, and the pyramidal Lucas-Kanade tracker follow the
-//! kornia-imgproc reference. See `NOTICE`
+//! response, the pyramidal Lucas-Kanade tracker, the warp and
+//! remap sampling rules, the filter kernels, and the
+//! structuring elements follow the kornia-imgproc reference.
+//! See `NOTICE`
 //! in the repository root.
 //!
 //! Gray images are single-channel `R32Float` textures. Response
@@ -29,11 +33,15 @@
 //! and wait, because the point list is their result.
 
 mod detect;
+mod filter;
 pub mod reference;
 mod track;
+mod warp;
 
 pub use detect::{DetectParams, KeyPoint};
+pub use filter::MorphShape;
 pub use track::{TrackParams, TrackedPoint};
+pub use warp::{BorderMode, Interpolation};
 
 use std::time::Duration;
 
