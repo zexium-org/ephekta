@@ -6,8 +6,11 @@ This product includes algorithms adapted from kornia-rs
 Version 2.0. The computer-vision kernels in src/cv.rs and
 src/shader/cv.slang are rewrites in Slang/Rust for ephekta's texture
 types; the BT.601 luma weights, half-pixel bilinear sampling
-convention, and 1-4-6-4-1 Gaussian pyramid kernel with reflect-101
-edges follow the kornia-imgproc reference implementation.
+convention, 1-4-6-4-1 Gaussian pyramid kernel with reflect-101
+edges, FAST segment test, Harris corner response, and
+non-maximum suppression rule follow the kornia-imgproc reference
+implementation. The CV sources also include src/cv/detect.rs,
+src/cv/reference.rs, and src/shader/cv_nms.slang.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

@@ -1,25 +1,34 @@
-//! Computer-vision foundation kernels: gray conversion, bilinear
-//! resize, and Gaussian pyramid generation, as Slang compute passes
-//! over ngpu textures.
+//! Computer-vision kernels as Slang compute passes.
 //!
-//! This is slice 1 of the CV port: the pixel-parallel base that
-//! feature detection (FAST/Harris) and Lucas-Kanade tracking build
-//! on. Nothing is read back to the CPU except through the explicit
-//! [`GrayImage::read_pixels`] verification path, so the zero-copy
+//! Gray conversion, bilinear resize, and Gaussian pyramid
+//! generation (slice 1); FAST and Harris corner response maps
+//! with non-maximum suppression and top-k point selection
+//! (slice 2), all over ngpu textures.
+//!
+//! Nothing is read back to the CPU except through the explicit
+//! [`GrayImage::read_pixels`] verification path and the point
+//! list of [`Ephekta::cv_detect_points`], so the zero-copy
 //! property of the compositing pipeline is preserved.
 //!
 //! Algorithms adapted from kornia-rs
 //! (<https://github.com/kornia/kornia-rs>), licensed under the
 //! Apache License, Version 2.0. The kernels are rewritten in Slang
 //! for ephekta's texture types; the BT.601 luma weights, half-pixel
-//! bilinear sampling, and the 1-4-6-4-1 pyramid kernel with
-//! reflect-101 edges follow the kornia-imgproc reference. See
-//! `NOTICE` in the repository root.
+//! bilinear sampling, the 1-4-6-4-1 pyramid kernel with
+//! reflect-101 edges, the FAST segment test, and the Harris
+//! response follow the kornia-imgproc reference. See `NOTICE`
+//! in the repository root.
 //!
-//! Gray images are single-channel `R32Float` textures. Operations
-//! submit on the context queue and return immediately; later work
-//! on the same queue is ordered after them, exactly like
-//! [`crate::Frame::finish`].
+//! Gray images are single-channel `R32Float` textures. Response
+//! operations submit on the context queue and return immediately;
+//! later work on the same queue is ordered after them, exactly
+//! like [`crate::Frame::finish`]. Detection submits and waits,
+//! because the point list is its result.
+
+mod detect;
+pub mod reference;
+
+pub use detect::{DetectParams, KeyPoint};
 
 use std::time::Duration;
 
@@ -128,7 +137,7 @@ impl Ephekta {
     /// Missing bindless id, texture creation, pipeline, or submit
     /// failure.
     pub fn cv_gray(&self, src: &Texture) -> Result<GrayImage> {
-        self.cv_dispatch(src, [src.width(), src.height()], 0)
+        self.cv_dispatch(src, [src.width(), src.height()], 0, 0.0, 0)
     }
 
     /// Bilinear resize of a gray image to `size`, half-pixel
@@ -140,7 +149,7 @@ impl Ephekta {
     /// `size` contains zero, or dispatch failure as
     /// [`Self::cv_gray`].
     pub fn cv_resize_gray(&self, src: &GrayImage, size: [u32; 2]) -> Result<GrayImage> {
-        self.cv_dispatch(&src.texture, size, 1)
+        self.cv_dispatch(&src.texture, size, 1, 0.0, 0)
     }
 
     /// One Gaussian pyramid step: 1-4-6-4-1 kernel, reflect-101
@@ -152,7 +161,7 @@ impl Ephekta {
     /// Dispatch failure as [`Self::cv_gray`].
     pub fn cv_pyr_down(&self, src: &GrayImage) -> Result<GrayImage> {
         let [w, h] = src.size();
-        self.cv_dispatch(&src.texture, [w.div_ceil(2), h.div_ceil(2)], 2)
+        self.cv_dispatch(&src.texture, [w.div_ceil(2), h.div_ceil(2)], 2, 0.0, 0)
     }
 
     /// Gaussian pyramid of `levels` images including `src` itself
@@ -180,7 +189,60 @@ impl Ephekta {
         Ok(pyramid)
     }
 
-    fn cv_dispatch(&self, src: &Texture, size: [u32; 2], mode: u32) -> Result<GrayImage> {
+    /// FAST corner response map of a gray image, same size as
+    /// `src`: zero within 3 pixels of the border, zero unless at
+    /// least `arc_length` consecutive pixels of the 16-pixel
+    /// Bresenham ring (radius 3) are all brighter than
+    /// `center + threshold` or all darker than
+    /// `center - threshold`, else the sum of absolute ring
+    /// differences (the kornia-imgproc score). Feed the map to
+    /// [`Self::cv_detect_points`] for points.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidCv`] for a non-finite or non-positive
+    /// `threshold` or an `arc_length` outside 1..=16; dispatch
+    /// failure as [`Self::cv_gray`] otherwise.
+    pub fn cv_fast_response(
+        &self,
+        src: &GrayImage,
+        threshold: f32,
+        arc_length: u32,
+    ) -> Result<GrayImage> {
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Err(Error::InvalidCv("FAST threshold must be positive"));
+        }
+        if !(1..=16).contains(&arc_length) {
+            return Err(Error::InvalidCv("FAST arc length must be in 1..=16"));
+        }
+        self.cv_dispatch(&src.texture, src.size(), 3, threshold, arc_length)
+    }
+
+    /// Harris corner response map of a gray image, same size as
+    /// `src`: Sobel gradients scaled by 1/8, 3x3 structure-tensor
+    /// box sum, then `max(0, det - k * trace^2)`; zero on the
+    /// 1-pixel border. `k` is conventionally 0.04..=0.06. Feed
+    /// the map to [`Self::cv_detect_points`] for points.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidCv`] for a non-finite `k`; dispatch
+    /// failure as [`Self::cv_gray`] otherwise.
+    pub fn cv_harris_response(&self, src: &GrayImage, k: f32) -> Result<GrayImage> {
+        if !k.is_finite() {
+            return Err(Error::InvalidCv("Harris k must be finite"));
+        }
+        self.cv_dispatch(&src.texture, src.size(), 4, k, 0)
+    }
+
+    fn cv_dispatch(
+        &self,
+        src: &Texture,
+        size: [u32; 2],
+        mode: u32,
+        param: f32,
+        aux: u32,
+    ) -> Result<GrayImage> {
         if size[0] == 0 || size[1] == 0 {
             return Err(Error::InvalidSize(size));
         }
@@ -206,7 +268,15 @@ impl Ephekta {
             pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[dst_id, src_id],
-                &[size[0], size[1], src.width(), src.height(), mode],
+                &[
+                    size[0],
+                    size[1],
+                    src.width(),
+                    src.height(),
+                    mode,
+                    param.to_bits(),
+                    aux,
+                ],
             );
             pass.declare_uses(&[
                 ResourceUse::texture(&dst, Access::WRITE),
@@ -216,102 +286,5 @@ impl Ephekta {
         }
         self.queue.submit([encoder.finish()?])?;
         Ok(GrayImage { texture: dst })
-    }
-}
-
-/// CPU reference implementations of the CV kernels. GPU tests
-/// compare against these; they mirror the shader math exactly
-/// (same weights, same sampling convention, same edge handling).
-pub mod reference {
-    /// BT.601 luma of row-major RGBA pixels.
-    #[must_use]
-    pub fn gray(pixels: &[[f32; 4]]) -> Vec<f32> {
-        pixels
-            .iter()
-            .map(|px| 0.299f32.mul_add(px[0], 0.587f32.mul_add(px[1], 0.114 * px[2])))
-            .collect()
-    }
-
-    fn at(src: &[f32], size: [u32; 2], x: i64, y: i64) -> f32 {
-        let cx = x.clamp(0, i64::from(size[0]) - 1);
-        let cy = y.clamp(0, i64::from(size[1]) - 1);
-        let index = usize::try_from(cy * i64::from(size[0]) + cx).unwrap_or(usize::MAX);
-        src.get(index).copied().unwrap_or(0.0)
-    }
-
-    /// Half-pixel bilinear resize of a row-major gray image.
-    /// `src` must hold `src_size[0] * src_size[1]` values.
-    #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "image sizes and coordinates fit f64/f32 exactly at CV scales"
-    )]
-    pub fn resize_bilinear(src: &[f32], src_size: [u32; 2], dst_size: [u32; 2]) -> Vec<f32> {
-        let mut dst = Vec::with_capacity((dst_size[0] * dst_size[1]) as usize);
-        for y in 0..dst_size[1] {
-            for x in 0..dst_size[0] {
-                let sx = ((f64::from(x) + 0.5) * f64::from(src_size[0]) / f64::from(dst_size[0])
-                    - 0.5)
-                    .clamp(0.0, f64::from(src_size[0]) - 1.0);
-                let sy = ((f64::from(y) + 0.5) * f64::from(src_size[1]) / f64::from(dst_size[1])
-                    - 0.5)
-                    .clamp(0.0, f64::from(src_size[1]) - 1.0);
-                let (x0, y0) = (sx.floor() as i64, sy.floor() as i64);
-                let (fx, fy) = ((sx - x0 as f64) as f32, (sy - y0 as f64) as f32);
-                let a = at(src, src_size, x0, y0);
-                let b = at(src, src_size, x0 + 1, y0);
-                let c = at(src, src_size, x0, y0 + 1);
-                let d = at(src, src_size, x0 + 1, y0 + 1);
-                dst.push(f32::mul_add(
-                    (d - c).mul_add(fx, c) - (b - a).mul_add(fx, a),
-                    fy,
-                    (b - a).mul_add(fx, a),
-                ));
-            }
-        }
-        dst
-    }
-
-    const fn reflect_101(index: i64, size: i64) -> i64 {
-        if size <= 1 {
-            return 0;
-        }
-        let period = 2 * size - 2;
-        let m = index.rem_euclid(period);
-        if m < size { m } else { period - m }
-    }
-
-    /// One 1-4-6-4-1 pyramid step with reflect-101 edges.
-    /// Returns the row-major output and its size,
-    /// `ceil(size / 2)` per axis. `src` must hold
-    /// `size[0] * size[1]` values.
-    #[must_use]
-    pub fn pyr_down(src: &[f32], size: [u32; 2]) -> (Vec<f32>, [u32; 2]) {
-        const W: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
-        let dst_size = [size[0].div_ceil(2), size[1].div_ceil(2)];
-        let mut dst = Vec::with_capacity((dst_size[0] * dst_size[1]) as usize);
-        for y in 0..dst_size[1] {
-            for x in 0..dst_size[0] {
-                let mut sum = 0.0f32;
-                for (j, wy) in W.iter().enumerate() {
-                    let sy = reflect_101(
-                        2 * i64::from(y) + i64::try_from(j).unwrap_or(0) - 2,
-                        i64::from(size[1]),
-                    );
-                    let mut row = 0.0f32;
-                    for (i, wx) in W.iter().enumerate() {
-                        let sx = reflect_101(
-                            2 * i64::from(x) + i64::try_from(i).unwrap_or(0) - 2,
-                            i64::from(size[0]),
-                        );
-                        row += wx * at(src, size, sx, sy);
-                    }
-                    sum += wy * row;
-                }
-                dst.push(sum / 256.0);
-            }
-        }
-        (dst, dst_size)
     }
 }

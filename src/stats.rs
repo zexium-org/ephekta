@@ -113,6 +113,9 @@ pub enum Error {
     RayQueryUnsupported,
     /// Invalid TAA / upscale parameters.
     InvalidTemporal,
+    /// Invalid computer-vision parameters, or a detection whose
+    /// candidate count exceeded the point-buffer capacity.
+    InvalidCv(&'static str),
     /// Output target texture cannot receive the finished frame:
     /// wrong size, unsupported format, or no storage-write view.
     InvalidOutputTarget(&'static str),
@@ -132,6 +135,7 @@ impl fmt::Display for Error {
                 write!(f, "adapter does not support ray query")
             }
             Self::InvalidTemporal => write!(f, "invalid temporal parameters"),
+            Self::InvalidCv(what) => write!(f, "invalid CV parameters: {what}"),
             Self::InvalidOutputTarget(what) => {
                 write!(f, "invalid output target: {what}")
             }

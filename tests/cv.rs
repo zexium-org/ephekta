@@ -129,3 +129,129 @@ fn gray_resize_pyramid_match_reference() {
         assert_close(&level.read_pixels(&fx).expect("readback"), &expected, 1e-5);
     }
 }
+
+fn squares(size: [u32; 2]) -> Vec<[f32; 4]> {
+    // Dark background, two bright squares: eight corners.
+    (0..size[0] * size[1])
+        .map(|i| {
+            let (x, y) = (i % size[0], i / size[0]);
+            let inside = ((10..26).contains(&x) && (8..24).contains(&y))
+                || ((40..52).contains(&x) && (30..42).contains(&y));
+            let v = if inside { 0.9 } else { 0.1 };
+            [v, v, v, 1.0]
+        })
+        .collect()
+}
+
+#[test]
+fn reference_detection_known_values() {
+    // Flat image: no FAST or Harris response anywhere.
+    let flat = vec![0.5f32; 16 * 16];
+    assert!(
+        reference::fast_response(&flat, [16, 16], 0.1, 9)
+            .iter()
+            .all(|v| *v == 0.0)
+    );
+    assert!(
+        reference::harris_response(&flat, [16, 16], 0.04)
+            .iter()
+            .all(|v| *v == 0.0)
+    );
+
+    // One bright square: FAST and Harris respond at its corners,
+    // Harris not along a straight edge midpoint.
+    let size = [32, 32];
+    let gray: Vec<f32> = (0..size[0] * size[1])
+        .map(|i| {
+            let (x, y) = (i % size[0], i / size[0]);
+            if (10..22).contains(&x) && (10..22).contains(&y) {
+                0.9
+            } else {
+                0.1
+            }
+        })
+        .collect();
+    let fast = reference::fast_response(&gray, size, 0.2, 9);
+    assert!(fast.iter().any(|v| *v > 0.0), "FAST corner response");
+    // Border ring is always zero.
+    assert!(fast[..32].iter().all(|v| *v == 0.0));
+    let harris = reference::harris_response(&gray, size, 0.04);
+    let at = |x: u32, y: u32| harris[(y * size[0] + x) as usize];
+    assert!(at(10, 10) > 0.0, "Harris at corner");
+    assert_eq!(at(16, 10), 0.0, "Harris on straight edge");
+
+    // NMS + top-k: plateau resolves to one point (lowest raster
+    // index), ordering is response desc then row then column.
+    let mut response = vec![0.0f32; 10 * 10];
+    response[2 * 10 + 2] = 5.0;
+    response[2 * 10 + 3] = 5.0; // plateau neighbour, suppressed
+    response[7 * 10 + 7] = 9.0;
+    response[7 * 10 + 1] = 9.0;
+    response[5 * 10 + 5] = 1.0; // below threshold
+    let params = ephekta::cv::DetectParams::new(2.0, 10);
+    let points = reference::detect(&response, [10, 10], &params);
+    let coords: Vec<[u32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+    assert_eq!(coords, [[1, 7], [7, 7], [2, 2]]);
+    let top2 = reference::detect(&response, [10, 10], &ephekta::cv::DetectParams::new(2.0, 2));
+    assert_eq!(top2.len(), 2);
+    assert_eq!([top2[0].x, top2[0].y], [1, 7]);
+}
+
+#[test]
+fn fast_harris_and_detect_match_reference() {
+    let Some((device, queue)) = gpu() else { return };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let size = [64, 48];
+    let pixels = squares(size);
+    let texture = upload(&device, &queue, size, &pixels);
+    let gray = fx.cv_gray(&texture).expect("gray");
+    let expected_gray = reference::gray(&pixels);
+
+    let fast = fx.cv_fast_response(&gray, 0.2, 9).expect("fast");
+    let fast_pixels = fast.read_pixels(&fx).expect("readback");
+    assert_close(
+        &fast_pixels,
+        &reference::fast_response(&expected_gray, size, 0.2, 9),
+        1e-5,
+    );
+
+    let harris = fx.cv_harris_response(&gray, 0.04).expect("harris");
+    let harris_pixels = harris.read_pixels(&fx).expect("readback");
+    assert_close(
+        &harris_pixels,
+        &reference::harris_response(&expected_gray, size, 0.04),
+        1e-6,
+    );
+
+    // GPU NMS + top-k against the reference run on the exact
+    // response values the GPU produced.
+    for (map, pixels, threshold) in [(&fast, &fast_pixels, 1.0), (&harris, &harris_pixels, 1e-4)] {
+        let params = ephekta::cv::DetectParams::new(threshold, 100);
+        let points = fx.cv_detect_points(map, &params).expect("detect");
+        let expected = reference::detect(pixels, size, &params);
+        assert!(!points.is_empty(), "corners detected");
+        assert_eq!(points.len(), expected.len());
+        for (a, e) in points.iter().zip(&expected) {
+            assert_eq!([a.x, a.y], [e.x, e.y]);
+            assert!((a.response - e.response).abs() < 1e-6);
+        }
+        // Top-k truncation keeps the strongest prefix.
+        let top3 = fx
+            .cv_detect_points(map, &ephekta::cv::DetectParams::new(threshold, 3))
+            .expect("detect top3");
+        assert_eq!(top3.len(), 3.min(points.len()));
+        assert_eq!([top3[0].x, top3[0].y], [points[0].x, points[0].y]);
+    }
+
+    // Invalid parameters are rejected, not panics.
+    assert!(fx.cv_fast_response(&gray, 0.0, 9).is_err());
+    assert!(fx.cv_fast_response(&gray, 0.2, 17).is_err());
+    assert!(fx.cv_harris_response(&gray, f32::NAN).is_err());
+    assert!(
+        fx.cv_detect_points(
+            &fast,
+            &ephekta::cv::DetectParams::new(1.0, 10).with_radius(0)
+        )
+        .is_err()
+    );
+}
