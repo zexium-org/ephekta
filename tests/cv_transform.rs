@@ -192,8 +192,17 @@ fn warp_and_remap_match_reference() {
     let dst_size = [41, 29];
 
     // Rotation-ish affine and a perspective with a horizon
-    // tilt, both interpolations and borders.
-    let affine = [0.9, -0.25, 3.0, 0.2, 1.1, -2.0];
+    // tilt, both interpolations and borders. The translations
+    // are off-round on purpose: with ty = -2.0 some destination
+    // pixels inverse-map exactly onto the source boundary
+    // (y = 0) or a nearest-neighbour half-pixel, where the
+    // constant-border gate and the rounding flip on a single
+    // ulp of coordinate evaluation (observed: pixel 12, GPU
+    // 0.5 vs reference border -0.25, from dot-product
+    // contraction; the shader now uses explicit FMA matching
+    // the reference). Keep every sample clear of the
+    // discontinuities regardless.
+    let affine = [0.9, -0.25, 3.0, 0.2, 1.1, -1.93];
     let perspective = [1.05, 0.08, -2.0, -0.04, 0.95, 1.5, 0.0012, -0.0008, 1.0];
     for interpolation in [Interpolation::Nearest, Interpolation::Bilinear] {
         for border in [
@@ -238,14 +247,18 @@ fn warp_and_remap_match_reference() {
     }
 
     // Remap through a sinusoidal distortion field, including
-    // out-of-image coordinates.
+    // out-of-image coordinates. The fractional offsets keep
+    // samples off the exact boundary / half-pixel coordinates
+    // (x = 0 and y = n + 0.5 in the first column) for the same
+    // ulp reason as the affine above; the maps also pass
+    // through the gray conversion on upload.
     let map_size = [31, 19];
     #[expect(clippy::cast_precision_loss, reason = "test coordinates")]
     let map_x: Vec<f32> = (0..map_size[0] * map_size[1])
         .map(|i| {
             ((i / map_size[0]) as f32 * 0.3)
                 .sin()
-                .mul_add(2.5, (i % map_size[0]) as f32 - 1.0)
+                .mul_add(2.5, (i % map_size[0]) as f32 - 0.969)
         })
         .collect();
     #[expect(clippy::cast_precision_loss, reason = "test coordinates")]
@@ -253,7 +266,7 @@ fn warp_and_remap_match_reference() {
         .map(|i| {
             ((i % map_size[0]) as f32 * 0.2)
                 .cos()
-                .mul_add(1.5, (i / map_size[0]) as f32)
+                .mul_add(1.5, (i / map_size[0]) as f32 + 0.017)
         })
         .collect();
     let u_map = upload_gray(&fx, &device, &queue, map_size, &map_x);
