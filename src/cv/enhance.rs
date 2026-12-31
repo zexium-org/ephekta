@@ -6,7 +6,7 @@
 //! (non-positive/NaN = 0, at or above 1 = 255, else
 //! round-half-to-even(value * 255)) and return `level / 255`.
 //! The binning, equalization LUT, CLAHE tile padding,
-//! clipping/redistribution, and fma blend follow kornia's
+//! clipping/redistribution, and bilinear blend follow kornia's
 //! `histogram` and `clahe` modules. Adapted from kornia-rs
 //! (<https://github.com/kornia/kornia-rs>), licensed under
 //! the Apache License, Version 2.0; see `NOTICE` in the
@@ -143,7 +143,7 @@ impl Ephekta {
                 g.tile_w as f32,
                 g.tile_h as f32,
             ],
-            [g.clip_limit as f32, g.lut_scale, g.inv_tw, g.inv_th],
+            [g.clip_limit as f32, g.lut_scale, 0.0, 0.0],
             [0.0, 256.0, 0.0, 0.0],
         ])?;
         let extended = [g.tiles_x * g.tile_w, g.tiles_y * g.tile_h];
@@ -162,7 +162,7 @@ impl Ephekta {
                 g.tile_w as f32,
                 g.tile_h as f32,
             ],
-            [g.clip_limit as f32, g.lut_scale, g.inv_tw, g.inv_th],
+            [g.clip_limit as f32, g.lut_scale, 0.0, 0.0],
             [0.0, 256.0, 0.0, 0.0],
         ])?;
         let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-clahe"));

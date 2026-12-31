@@ -26,14 +26,21 @@ import ngpu_std;
 // redistribution (uniform batch, then residual with stride
 // max(256 / residual, 1)), cdf scaled by 255 / tile_area with
 // round-half-to-even. Mode 5 blends the four surrounding
-// tile LUTs bilinearly with explicit fma in kornia's nesting
-// order, so the result does not depend on backend contraction.
+// tile LUTs bilinearly. The blend weights are rational with
+// denominators 2*tile_w and 2*tile_h, so it is evaluated in
+// exact integer arithmetic (round-half-to-even of the exact
+// quotient) whenever the numerator fits u32: a float blend
+// lands within 1 ulp of a .5 boundary for some pixels, and
+// whether fma() is fused or lowered to mul+add then flips
+// the rounded level between backends. Only tiles too large
+// for the u32 numerator (tile area above ~4.2M px) fall back
+// to the float blend, where that boundary rounding is
+// backend-dependent.
 //
 // Params buffer rows (float4):
 //   0: width, height, src_width, src_height
 //   1: tiles_x, tiles_y, tile_w, tile_h
-//   2: clip_limit (integer, 0 disables), lut_scale,
-//      inv_tile_w, inv_tile_h
+//   2: clip_limit (integer, 0 disables), lut_scale, 0, 0
 //   3: total pixels, num_bins, 0, 0
 // Push word: mode. Sizes and counts are exact in f32 at the
 // validated caps.
@@ -184,27 +191,54 @@ void cs_main(DirectSpatial<float> dst, Interpolated<float4> src,
         return;
     }
 
-    // Mode 5: CLAHE bilinear tile-LUT blend.
+    // Mode 5: CLAHE bilinear tile-LUT blend. Kornia's tile
+    // coordinate is x / tile_w - 0.5 = (2x - tile_w) /
+    // (2 * tile_w); split it into tile index and exact
+    // rational weight numerator / (2 * tile_w).
     uint tiles_x = uint(p1.x);
     uint tiles_y = uint(p1.y);
-    float txf = fma(float(id.x), p2.z, -0.5);
-    float tyf = fma(float(id.y), p2.w, -0.5);
-    int tx1 = int(floor(txf));
-    int ty1 = int(floor(tyf));
-    float xa = txf - float(tx1);
-    float ya = tyf - float(ty1);
-    float xa1 = 1.0 - xa;
-    float ya1 = 1.0 - ya;
+    int den_x = 2 * int(p1.z);
+    int den_y = 2 * int(p1.w);
+    int num_x = 2 * int(id.x) - int(p1.z);
+    int num_y = 2 * int(id.y) - int(p1.w);
+    int tx1 = num_x >= 0 ? num_x / den_x
+                         : -((-num_x + den_x - 1) / den_x);
+    int ty1 = num_y >= 0 ? num_y / den_y
+                         : -((-num_y + den_y - 1) / den_y);
+    int xa_num = num_x - tx1 * den_x;
+    int ya_num = num_y - ty1 * den_y;
     uint ix1 = uint(max(tx1, 0));
     uint ix2 = uint(min(tx1 + 1, int(tiles_x) - 1));
     uint iy1 = uint(max(ty1, 0));
     uint iy2 = uint(min(ty1 + 1, int(tiles_y) - 1));
-    float l00 = float(lut[(iy1 * tiles_x + ix1) * 256u + level]);
-    float l01 = float(lut[(iy1 * tiles_x + ix2) * 256u + level]);
-    float l10 = float(lut[(iy2 * tiles_x + ix1) * 256u + level]);
-    float l11 = float(lut[(iy2 * tiles_x + ix2) * 256u + level]);
-    float i1 = fma(l00, xa1, l01 * xa);
-    float i2 = fma(l10, xa1, l11 * xa);
+    uint l00 = lut[(iy1 * tiles_x + ix1) * 256u + level];
+    uint l01 = lut[(iy1 * tiles_x + ix2) * 256u + level];
+    uint l10 = lut[(iy2 * tiles_x + ix1) * 256u + level];
+    uint l11 = lut[(iy2 * tiles_x + ix2) * 256u + level];
+    // Exact integer blend while 255 * den_x * den_y fits
+    // u32 (den_x * den_y <= 16843009).
+    if (den_x <= 16843009 / den_y) {
+        uint wx0 = uint(den_x - xa_num);
+        uint wx1 = uint(xa_num);
+        uint wy0 = uint(den_y - ya_num);
+        uint wy1 = uint(ya_num);
+        uint num = wx0 * wy0 * l00 + wx1 * wy0 * l01
+                 + wx0 * wy1 * l10 + wx1 * wy1 * l11;
+        uint den = uint(den_x) * uint(den_y);
+        uint q = num / den;
+        uint r = num % den;
+        if (2u * r > den || (2u * r == den && (q & 1u) == 1u)) {
+            q += 1u;
+        }
+        dst[id.xy] = float(q) / 255.0;
+        return;
+    }
+    float xa = float(xa_num) / float(den_x);
+    float ya = float(ya_num) / float(den_y);
+    float xa1 = 1.0 - xa;
+    float ya1 = 1.0 - ya;
+    float i1 = fma(float(l00), xa1, float(l01) * xa);
+    float i2 = fma(float(l10), xa1, float(l11) * xa);
     float res = fma(i1, ya1, i2 * ya);
     dst[id.xy] = float(clamp(rint_ties_even(res), 0, 255)) / 255.0;
 }

@@ -199,18 +199,27 @@ impl Ephekta {
     }
 
     fn sift_subtract(&self, a: &GrayImage, b: &GrayImage) -> Result<GrayImage> {
-        let dst = self.cv_create_gray(a.size())?;
+        let size = a.size();
+        let dst = self.cv_create_gray(size)?;
         let dummy = self.sift_dummy_buffer()?;
         let counter = self.sift_dummy_counter()?;
+        // The shader bounds-checks against params width/height
+        // in every mode; zeros would make every thread return
+        // and leave the DoG plane unwritten.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "image sizes are exact in f32 at practical scales"
+        )]
+        let pass_params = [size[0] as f32, size[1] as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         self.sift_pass(
             &dst,
             &[a, b, a, a, a],
             &dummy,
             &counter,
             &dummy,
-            &[0.0; 8],
+            &pass_params,
             0,
-            a.size(),
+            size,
         )?;
         Ok(dst)
     }
@@ -221,13 +230,27 @@ impl Ephekta {
         let dst = self.cv_create_gray(dst_size)?;
         let dummy = self.sift_dummy_buffer()?;
         let counter = self.sift_dummy_counter()?;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "image sizes are exact in f32 at practical scales"
+        )]
+        let pass_params = [
+            dst_size[0] as f32,
+            dst_size[1] as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
         self.sift_pass(
             &dst,
             &[src, src, src, src, src],
             &dummy,
             &counter,
             &dummy,
-            &[0.0; 8],
+            &pass_params,
             1,
             dst_size,
         )?;
