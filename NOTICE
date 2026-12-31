@@ -12,7 +12,13 @@ non-maximum suppression rule, pyramidal Lucas-Kanade
 tracker, warp/remap sampling rules, separable/box/Gaussian/
 bilateral/median filter kernels, and morphological
 structuring elements follow the kornia-imgproc reference
-implementation. The depth validity and flying-pixel rules
+implementation. The histogram binning, equalization LUT,
+CLAHE tile padding, clipping/redistribution and blend, and
+the integer Canny pipeline (Sobel gradients, fixed-point
+sector non-maximum suppression, hysteresis reachability)
+follow kornia-imgproc's histogram, clahe, and canny modules
+(ephekta quantizes float gray values to 256 levels first
+and returns level/255, where kornia works on u8). The depth validity and flying-pixel rules
 follow kornia-imgproc's depth module; the TSDF projective
 signed distance, truncation, running-mean update, ray
 march, zero-crossing interpolation, and trilinear-gradient
@@ -21,12 +27,14 @@ tsdf_core (ephekta's volume is a bounded dense grid where
 kornia-3d's is a sparse block hash). The CV sources also
 include src/cv/detect.rs, src/cv/track.rs, src/cv/warp.rs,
 src/cv/filter.rs, src/cv/depth.rs, src/cv/tsdf.rs,
+src/cv/enhance.rs, src/cv/canny.rs,
 src/cv/tsdf/readback.rs, src/cv/reference.rs,
 src/cv/reference/transform.rs,
-src/cv/reference/depth_tsdf.rs, src/shader/cv_nms.slang,
+src/cv/reference/depth_tsdf.rs, src/cv/reference/enhance.rs,
+src/shader/cv_nms.slang,
 src/shader/cv_lk.slang, src/shader/cv_warp.slang,
-src/shader/cv_filter.slang, src/shader/cv_depth.slang, and
-src/shader/cv_tsdf.slang.
+src/shader/cv_filter.slang, src/shader/cv_depth.slang, src/shader/cv_tsdf.slang,
+src/shader/cv_hist.slang, and src/shader/cv_canny.slang.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
