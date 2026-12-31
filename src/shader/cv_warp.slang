@@ -95,12 +95,21 @@ void cs_main(DirectSpatial<float> dst, Interpolated<float4> src,
         p = float2(map_x.Load(int3(int2(id.xy), 0)).r,
                    map_y.Load(int3(int2(id.xy), 0)).r);
     } else {
+        // Explicit FMA in the reference's nesting order, not
+        // dot(): contraction of a dot product is backend-defined,
+        // and a source coordinate landing exactly on the border
+        // gate or a nearest half-pixel flips on that ulp (affine
+        // ty = -2.0 mapped dst (12, 0) to y = -6e-8 under FMA
+        // but y = 0 under mul+add). FMA makes the coordinate
+        // backend-independent and identical to the CPU reference.
         float3 row0 = params[0].xyz;
         float3 row1 = params[1].xyz;
-        float3 homogeneous = float3(float2(id.xy), 1.0);
-        p = float2(dot(row0, homogeneous), dot(row1, homogeneous));
+        float2 xy = float2(id.xy);
+        p = float2(fma(row0.x, xy.x, fma(row0.y, xy.y, row0.z)),
+                   fma(row1.x, xy.x, fma(row1.y, xy.y, row1.z)));
         if (mode == 1u) {
-            float w = dot(params[2].xyz, homogeneous);
+            float3 row2 = params[2].xyz;
+            float w = fma(row2.x, xy.x, fma(row2.y, xy.y, row2.z));
             p = p / w;
         }
     }
