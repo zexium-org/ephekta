@@ -280,3 +280,210 @@ pub(crate) fn sort_points(points: &mut [KeyPoint]) {
             .then(a.x.cmp(&b.x))
     });
 }
+
+/// Bilinear sample with clamped edges; pixel centers sit at
+/// integer coordinates. `src` must hold `size[0] * size[1]`
+/// values.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "image sizes and clamped coordinates fit f32/u32 at CV scales"
+)]
+fn sample_bilinear(src: &[f32], size: [u32; 2], pos: [f32; 2]) -> f32 {
+    let clamped_x = pos[0].clamp(0.0, size[0] as f32 - 1.0);
+    let clamped_y = pos[1].clamp(0.0, size[1] as f32 - 1.0);
+    let (floor_x, floor_y) = (clamped_x.floor(), clamped_y.floor());
+    let (frac_x, frac_y) = (clamped_x - floor_x, clamped_y - floor_y);
+    let (index_x, index_y) = (floor_x as u32, floor_y as u32);
+    let high_x = (index_x + 1).min(size[0] - 1);
+    let high_y = (index_y + 1).min(size[1] - 1);
+    let top_left = at(src, size, i64::from(index_x), i64::from(index_y));
+    let top_right = at(src, size, i64::from(high_x), i64::from(index_y));
+    let bottom_left = at(src, size, i64::from(index_x), i64::from(high_y));
+    let bottom_right = at(src, size, i64::from(high_x), i64::from(high_y));
+    let top = (top_right - top_left).mul_add(frac_x, top_left);
+    let bottom = (bottom_right - bottom_left).mul_add(frac_x, bottom_left);
+    (bottom - top).mul_add(frac_y, top)
+}
+
+/// Normalized Scharr gradient at a fractional position: the 3x3
+/// stencil taps are bilinear samples, as in the shader.
+fn scharr_at(src: &[f32], size: [u32; 2], pos: [f32; 2]) -> [f32; 2] {
+    let tap = |dx: f32, dy: f32| sample_bilinear(src, size, [pos[0] + dx, pos[1] + dy]);
+    let (nw, north, ne) = (tap(-1.0, -1.0), tap(0.0, -1.0), tap(1.0, -1.0));
+    let (west, east) = (tap(-1.0, 0.0), tap(1.0, 0.0));
+    let (sw, south, se) = (tap(-1.0, 1.0), tap(0.0, 1.0), tap(1.0, 1.0));
+    [
+        f32::mul_add(east, 0.3125, (ne + se) * 0.09375)
+            - f32::mul_add(west, 0.3125, (nw + sw) * 0.09375),
+        f32::mul_add(south, 0.3125, (sw + se) * 0.09375)
+            - f32::mul_add(north, 0.3125, (nw + ne) * 0.09375),
+    ]
+}
+
+/// One pyramid level of the reference tracker. Returns the
+/// refined guess and whether the track is still alive; on the
+/// base level also the mean absolute patch error.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "window offsets and level counts are small integers"
+)]
+fn track_level(
+    prev_level: &[f32],
+    next_level: &[f32],
+    level_size: [u32; 2],
+    center: [f32; 2],
+    guess: [f32; 2],
+    level: u32,
+    params: &super::TrackParams,
+) -> ([f32; 2], bool, f32) {
+    let radius = i64::from(params.radius);
+    let window_pixels = ((2 * radius + 1) * (2 * radius + 1)) as f32;
+    let inside = |pos: [f32; 2]| {
+        pos[0] >= 0.0
+            && pos[1] >= 0.0
+            && pos[0] < level_size[0] as f32
+            && pos[1] < level_size[1] as f32
+    };
+    if !inside(center) || !inside(guess) {
+        return (guess, false, 0.0);
+    }
+    let offsets: Vec<[f32; 2]> = (-radius..=radius)
+        .flat_map(|wy| (-radius..=radius).map(move |wx| [wx as f32, wy as f32]))
+        .collect();
+    let mut patch = Vec::with_capacity(offsets.len());
+    let mut grads = Vec::with_capacity(offsets.len());
+    let (mut sxx, mut sxy, mut syy) = (0.0f32, 0.0f32, 0.0f32);
+    for offset in &offsets {
+        let pos = [center[0] + offset[0], center[1] + offset[1]];
+        patch.push(sample_bilinear(prev_level, level_size, pos));
+        let grad = scharr_at(prev_level, level_size, pos);
+        grads.push(grad);
+        sxx = grad[0].mul_add(grad[0], sxx);
+        sxy = grad[0].mul_add(grad[1], sxy);
+        syy = grad[1].mul_add(grad[1], syy);
+    }
+    let det = sxx.mul_add(syy, -(sxy * sxy));
+    let trace = sxx + syy;
+    let delta = sxx - syy;
+    let lambda_min = (trace - f32::mul_add(4.0 * sxy, sxy, delta * delta).sqrt()) * 0.5;
+    if det.abs() < 1e-7 || lambda_min / window_pixels < params.min_eigen_threshold {
+        return (guess, false, 0.0);
+    }
+    let inv_det = 1.0 / det;
+    let mut guess = guess;
+    for _ in 0..params.max_iterations {
+        let (mut rhs_x, mut rhs_y) = (0.0f32, 0.0f32);
+        for ((offset, patch_value), grad) in offsets.iter().zip(&patch).zip(&grads) {
+            let pos = [guess[0] + offset[0], guess[1] + offset[1]];
+            let diff = sample_bilinear(next_level, level_size, pos) - patch_value;
+            rhs_x = (-grad[0]).mul_add(diff, rhs_x);
+            rhs_y = (-grad[1]).mul_add(diff, rhs_y);
+        }
+        let step = [
+            syy.mul_add(rhs_x, -(sxy * rhs_y)) * inv_det,
+            sxx.mul_add(rhs_y, -(sxy * rhs_x)) * inv_det,
+        ];
+        guess = [guess[0] + step[0], guess[1] + step[1]];
+        if step[0].hypot(step[1]) < params.epsilon {
+            break;
+        }
+        if !inside(guess) {
+            return (guess, false, 0.0);
+        }
+    }
+    let error = if level == 0 {
+        let sum: f32 = offsets
+            .iter()
+            .zip(&patch)
+            .map(|(offset, patch_value)| {
+                let pos = [guess[0] + offset[0], guess[1] + offset[1]];
+                (sample_bilinear(next_level, level_size, pos) - patch_value).abs()
+            })
+            .sum();
+        sum / window_pixels
+    } else {
+        0.0
+    };
+    (guess, true, error)
+}
+
+/// Pyramidal Lucas-Kanade point tracking over row-major gray
+/// images.
+///
+/// Mirrors [`crate::Ephekta::cv_track_points`]: same pyramid
+/// levels, window, Scharr gradients, minimum-eigenvalue
+/// rejection, Gauss-Newton iterations, and error definition.
+/// `prev` and `next` must each hold `size[0] * size[1]` values.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "level counts are small integers"
+)]
+pub fn track_points(
+    prev: &[f32],
+    next: &[f32],
+    size: [u32; 2],
+    points: &[[f32; 2]],
+    params: &super::TrackParams,
+) -> Vec<super::TrackedPoint> {
+    let levels = super::track::usable_levels(size, params);
+    let build = |src: &[f32]| {
+        let mut pyramid = vec![(src.to_vec(), size)];
+        while u32::try_from(pyramid.len()).unwrap_or(u32::MAX) < levels {
+            let Some((last, last_size)) = pyramid.last() else {
+                break;
+            };
+            pyramid.push(pyr_down(last, *last_size));
+        }
+        pyramid
+    };
+    let prev_pyr = build(prev);
+    let next_pyr = build(next);
+
+    points
+        .iter()
+        .map(|point| {
+            let coarse_scale = 1.0 / (1u32 << (levels - 1)) as f32;
+            let mut guess = [point[0] * coarse_scale, point[1] * coarse_scale];
+            let mut status = true;
+            let mut error = 0.0f32;
+            for level in (0..levels).rev() {
+                if level + 1 < levels {
+                    guess = [guess[0] * 2.0, guess[1] * 2.0];
+                }
+                if !status {
+                    continue;
+                }
+                let Some((prev_level, level_size)) = prev_pyr.get(level as usize) else {
+                    status = false;
+                    continue;
+                };
+                let Some((next_level, _)) = next_pyr.get(level as usize) else {
+                    status = false;
+                    continue;
+                };
+                let scale = 1.0 / (1u32 << level) as f32;
+                let center = [point[0] * scale, point[1] * scale];
+                let (refined, alive, level_error) = track_level(
+                    prev_level,
+                    next_level,
+                    *level_size,
+                    center,
+                    guess,
+                    level,
+                    params,
+                );
+                guess = refined;
+                status = alive;
+                error = level_error;
+            }
+            super::TrackedPoint {
+                position: guess,
+                status,
+                error,
+            }
+        })
+        .collect()
+}

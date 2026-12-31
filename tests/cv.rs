@@ -255,3 +255,143 @@ fn fast_harris_and_detect_match_reference() {
         .is_err()
     );
 }
+
+/// Smooth synthetic texture: sinusoids plus Gaussian bumps, so
+/// Lucas-Kanade has well-conditioned structure everywhere.
+fn texture_at(x: f32, y: f32) -> f32 {
+    let bump = |cx: f32, cy: f32, sigma: f32| {
+        let (dx, dy) = (x - cx, y - cy);
+        (-f32::mul_add(dy, dy, dx * dx) / (2.0 * sigma * sigma)).exp()
+    };
+    0.4f32.mul_add(
+        -bump(100.0, 38.0, 9.0),
+        0.45f32.mul_add(
+            bump(130.0, 90.0, 10.0),
+            0.5f32.mul_add(
+                bump(60.0, 50.0, 12.0),
+                0.2f32.mul_add(
+                    ((x + y) * 0.045).sin(),
+                    (0.45 * x.mul_add(0.11, 1.7).sin()).mul_add(y.mul_add(0.13, -0.6).cos(), 0.45),
+                ),
+            ),
+        ),
+    )
+}
+
+/// Gray image of the texture translated by `shift`: the content
+/// at `p` in the result sat at `p - shift` in the original, so
+/// tracked points move by exactly `shift`.
+fn translated(size: [u32; 2], shift: [f32; 2]) -> Vec<f32> {
+    (0..size[0] * size[1])
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test coordinates")]
+            let (x, y) = ((i % size[0]) as f32, (i / size[0]) as f32);
+            texture_at(x - shift[0], y - shift[1])
+        })
+        .collect()
+}
+
+fn track_points_grid() -> Vec<[f32; 2]> {
+    let mut points = Vec::new();
+    for y in [40.0, 72.0, 104.0] {
+        for x in [48.0, 80.0, 112.0, 144.0] {
+            points.push([x, y]);
+        }
+    }
+    points
+}
+
+fn assert_tracked(tracked: &[ephekta::cv::TrackedPoint], points: &[[f32; 2]], shift: [f32; 2]) {
+    assert_eq!(tracked.len(), points.len());
+    let mut worst = 0.0f32;
+    for (track, point) in tracked.iter().zip(points) {
+        assert!(track.status, "point {point:?} lost");
+        let error = (track.position[0] - point[0] - shift[0])
+            .hypot(track.position[1] - point[1] - shift[1]);
+        worst = worst.max(error);
+        assert!(
+            error < 0.15,
+            "shift {shift:?} point {point:?}: tracked to {:?}, shift error {error}",
+            track.position
+        );
+        assert!(track.error < 0.02, "patch error {}", track.error);
+    }
+    assert!(worst < 0.15, "worst shift error {worst}");
+}
+
+#[test]
+fn reference_tracking_known_translation() {
+    let size = [192, 144];
+    let prev = translated(size, [0.0, 0.0]);
+    let points = track_points_grid();
+    let params = ephekta::cv::TrackParams::new();
+    // Subpixel shift, then a shift only the pyramid can capture.
+    for shift in [[3.4, -2.3], [12.7, 8.2], [-9.6, 5.5]] {
+        let next = translated(size, shift);
+        let tracked = reference::track_points(&prev, &next, size, &points, &params);
+        assert_tracked(&tracked, &points, shift);
+    }
+
+    // Flat image: no structure, every track is lost.
+    let flat = vec![0.5f32; (size[0] * size[1]) as usize];
+    let tracked = reference::track_points(&flat, &flat, size, &points, &params);
+    assert!(tracked.iter().all(|track| !track.status));
+
+    // A point outside the image is lost, not a panic.
+    let tracked = reference::track_points(&prev, &prev, size, &[[-5.0, 40.0]], &params);
+    assert!(!tracked[0].status);
+}
+
+#[test]
+fn tracking_matches_known_translation() {
+    let Some((device, queue)) = gpu() else { return };
+    let fx = Ephekta::new(&device, &queue).expect("ephekta");
+    let size = [192, 144];
+    let points = track_points_grid();
+    let params = ephekta::cv::TrackParams::new();
+
+    let to_rgba =
+        |gray: &[f32]| -> Vec<[f32; 4]> { gray.iter().map(|v| [*v, *v, *v, 1.0]).collect() };
+    let prev_gray = translated(size, [0.0, 0.0]);
+    let prev = fx
+        .cv_gray(&upload(&device, &queue, size, &to_rgba(&prev_gray)))
+        .expect("gray prev");
+
+    for shift in [[3.4, -2.3], [12.7, 8.2]] {
+        let next_gray = translated(size, shift);
+        let next = fx
+            .cv_gray(&upload(&device, &queue, size, &to_rgba(&next_gray)))
+            .expect("gray next");
+        let tracked = fx
+            .cv_track_points(&prev, &next, &points, &params)
+            .expect("track");
+        assert_tracked(&tracked, &points, shift);
+        // And against the CPU reference on the same images.
+        let expected = reference::track_points(&prev_gray, &next_gray, size, &points, &params);
+        for (actual, reference) in tracked.iter().zip(&expected) {
+            assert_eq!(actual.status, reference.status);
+            let delta = (actual.position[0] - reference.position[0])
+                .hypot(actual.position[1] - reference.position[1]);
+            assert!(delta < 0.05, "GPU vs reference delta {delta}");
+        }
+    }
+
+    // Empty input and invalid parameters.
+    assert_eq!(
+        fx.cv_track_points(&prev, &prev, &[], &params)
+            .expect("empty"),
+        [] as [ephekta::cv::TrackedPoint; 0]
+    );
+    assert!(
+        fx.cv_track_points(&prev, &prev, &points, &params.with_radius(0))
+            .is_err()
+    );
+    assert!(
+        fx.cv_track_points(&prev, &prev, &points, &params.with_radius(11))
+            .is_err()
+    );
+    assert!(
+        fx.cv_track_points(&prev, &prev, &points, &params.with_epsilon(f32::NAN))
+            .is_err()
+    );
+}
