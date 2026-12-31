@@ -29,6 +29,9 @@ mod common;
 #[path = "cv.rs"]
 mod cv;
 #[cfg(target_os = "linux")]
+#[path = "cv_depth_tsdf.rs"]
+mod cv_depth_tsdf;
+#[cfg(target_os = "linux")]
 #[path = "cv_transform.rs"]
 mod cv_transform;
 #[cfg(target_os = "linux")]

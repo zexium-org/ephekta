@@ -1,16 +1,17 @@
-//! CPU reference implementations of the CV kernels.
-//!
-//! GPU tests compare against these; they mirror the shader math
-//! (same weights, same sampling convention, same edge handling,
-//! same suppression and tie-breaking rules).
+//! CPU reference implementations of the CV kernels. GPU tests
+//! compare against these; they mirror the shader math (same
+//! weights, sampling, edge handling, and tie-breaking).
 //!
 //! Algorithms adapted from kornia-rs
-//! (<https://github.com/kornia/kornia-rs>), licensed under the
-//! Apache License, Version 2.0; see `NOTICE` in the repository
-//! root.
+//! (<https://github.com/kornia/kornia-rs>), Apache-2.0; see
+//! `NOTICE` in the repository root.
 
+mod depth_tsdf;
 mod transform;
 
+pub use depth_tsdf::{
+    TsdfGrid, depth_flying_pixel_mask, depth_invalidate, tsdf_integrate, tsdf_raycast,
+};
 pub use transform::{
     bilateral_filter, box_blur, dilate, erode, gaussian_blur, median_blur, morph_close, morph_open,
     remap, separable_filter, warp_affine, warp_perspective,

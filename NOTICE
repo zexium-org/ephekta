@@ -12,12 +12,21 @@ non-maximum suppression rule, pyramidal Lucas-Kanade
 tracker, warp/remap sampling rules, separable/box/Gaussian/
 bilateral/median filter kernels, and morphological
 structuring elements follow the kornia-imgproc reference
-implementation. The CV sources also include
-src/cv/detect.rs, src/cv/track.rs, src/cv/warp.rs,
-src/cv/filter.rs, src/cv/reference.rs,
-src/cv/reference/transform.rs, src/shader/cv_nms.slang,
-src/shader/cv_lk.slang, src/shader/cv_warp.slang, and
-src/shader/cv_filter.slang.
+implementation. The depth validity and flying-pixel rules
+follow kornia-imgproc's depth module; the TSDF projective
+signed distance, truncation, running-mean update, ray
+march, zero-crossing interpolation, and trilinear-gradient
+normal math follow kornia-3d and kornia-oxide-kernels'
+tsdf_core (ephekta's volume is a bounded dense grid where
+kornia-3d's is a sparse block hash). The CV sources also
+include src/cv/detect.rs, src/cv/track.rs, src/cv/warp.rs,
+src/cv/filter.rs, src/cv/depth.rs, src/cv/tsdf.rs,
+src/cv/tsdf/readback.rs, src/cv/reference.rs,
+src/cv/reference/transform.rs,
+src/cv/reference/depth_tsdf.rs, src/shader/cv_nms.slang,
+src/shader/cv_lk.slang, src/shader/cv_warp.slang,
+src/shader/cv_filter.slang, src/shader/cv_depth.slang, and
+src/shader/cv_tsdf.slang.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
