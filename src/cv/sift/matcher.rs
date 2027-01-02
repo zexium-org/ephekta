@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use ngpu::api::{Access, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse};
+use ngpu::api::encoder::{BufferUse, ResourceUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use super::SIFT_DESCRIPTOR_LEN;
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -21,7 +22,7 @@ pub struct SiftMatch {
     pub distance: f32,
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Match query descriptors against train descriptors by
     /// brute-force nearest neighbour on the GPU, with
     /// Lowe's ratio test: a match survives when
@@ -117,23 +118,24 @@ impl Ephekta {
         query: &[[f32; SIFT_DESCRIPTOR_LEN]],
         train: &[[f32; SIFT_DESCRIPTOR_LEN]],
     ) -> Result<Vec<(f32, f32, f32)>> {
-        let upload = |label: &str, set: &[[f32; SIFT_DESCRIPTOR_LEN]]| -> Result<_> {
-            let buffer = self.device.create_buffer(&BufferDesc {
-                label: Some(label),
-                size: u64::try_from(set.len()).unwrap_or(1) * 512,
-                kind: BufferKind::Scattered,
-                element_stride: Some(16),
-                flags: BufferFlags::COPY_SRC,
-            })?;
-            let mut raw = Vec::with_capacity(set.len() * 512);
-            for descriptor in set {
-                for value in descriptor {
-                    raw.extend_from_slice(&value.to_le_bytes());
+        let upload =
+            |label: &str, set: &[[f32; SIFT_DESCRIPTOR_LEN]]| -> Result<crate::gpu::Buffer<'d>> {
+                let buffer = crate::gpu::create_buffer(
+                    &self.device,
+                    Some(label),
+                    u64::try_from(set.len()).unwrap_or(1) * 512,
+                    16,
+                    BufferUsage::COPY_SRC,
+                )?;
+                let mut raw = Vec::with_capacity(set.len() * 512);
+                for descriptor in set {
+                    for value in descriptor {
+                        raw.extend_from_slice(&value.to_le_bytes());
+                    }
                 }
-            }
-            self.queue.write_buffer(&buffer, 0, &raw)?;
-            Ok(buffer)
-        };
+                self.queue.write_buffer_sync(&buffer, 0, &raw)?;
+                Ok(buffer)
+            };
         let query_buf = upload("ephekta-cv-sift-query", query)?;
         let train_buf = upload("ephekta-cv-sift-train", train)?;
         let output = self.sift_buffer(
@@ -152,22 +154,24 @@ impl Ephekta {
         let pipeline = self.pipelines.get(PipelineKind::CvSiftMatch)?;
         let query_count = u32::try_from(query.len()).unwrap_or(u32::MAX);
         let train_count = u32::try_from(train.len()).unwrap_or(u32::MAX);
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-sift-match"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-sift-match"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-sift-match"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-sift-match"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[query_id, train_id, output_id],
-                &[query_count, train_count],
+                ngpu::api::encoder::PushWords::new([query_count, train_count]),
             );
             pass.declare_uses(&[
-                ResourceUse::buffer(&query_buf, Access::READ),
-                ResourceUse::buffer(&train_buf, Access::READ),
-                ResourceUse::buffer(&output, Access::WRITE),
+                ResourceUse::buffer(&query_buf, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&train_buf, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&output, BufferUse::COMPUTE_STORAGE_WRITE),
             ]);
-            pass.dispatch_workgroups(query_count.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(query_count.div_ceil(64))?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         let index = self.queue.submit([encoder.finish()?])?;
         self.queue.wait_timeout(index, Duration::from_secs(30))?;

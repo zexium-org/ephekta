@@ -185,20 +185,20 @@ pub struct SiftFeatures {
 /// One octave of the SIFT scale space.
 #[derive(Clone)]
 #[non_exhaustive]
-pub struct SiftOctave {
+pub struct SiftOctave<'d> {
     pub size: [u32; 2],
     /// `layers + 3` Gaussian planes, blur increasing.
-    pub gaussian: Vec<GrayImage>,
+    pub gaussian: Vec<GrayImage<'d>>,
     /// `layers + 2` difference-of-Gaussian planes,
     /// `dog[i] = gaussian[i + 1] - gaussian[i]`.
-    pub dog: Vec<GrayImage>,
+    pub dog: Vec<GrayImage<'d>>,
 }
 
 /// The Gaussian/DoG scale space of a gray image.
 #[derive(Clone)]
 #[non_exhaustive]
-pub struct SiftPyramid {
-    pub octaves: Vec<SiftOctave>,
+pub struct SiftPyramid<'d> {
+    pub octaves: Vec<SiftOctave<'d>>,
 }
 
 /// Gaussian kernel for `sigma`, kornia's

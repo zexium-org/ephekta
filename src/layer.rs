@@ -1,5 +1,5 @@
+use crate::gpu::Texture;
 use crate::{ColorMeta, PlanarVideoFrame};
-use ngpu::api::Texture;
 
 /// Blend mode, applied in linear working space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -180,13 +180,16 @@ impl Default for Transform {
 /// YUV420P: R8 x3, P010: Rg8 + Rgba8 holding raw 16-bit codes).
 #[derive(Clone, Copy)]
 #[non_exhaustive]
-pub enum LayerSource<'a> {
-    Rgba(&'a Texture),
-    Video(&'a PlanarVideoFrame),
+pub enum LayerSource<'d, 'a> {
+    Rgba(&'a Texture<'d>),
+    /// Two-plane video (NV12 or P010).
+    Video2(&'a PlanarVideoFrame<'d, 2>),
+    /// Three-plane video (YUV420P).
+    Video3(&'a PlanarVideoFrame<'d, 3>),
 }
 
-pub struct LayerRecord {
-    pub(crate) planes: [Texture; 3],
+pub struct LayerRecord<'d> {
+    pub(crate) planes: [Texture<'d>; 3],
     pub(crate) mode: u32,
     pub(crate) src_size: [u32; 2],
     pub(crate) meta: ColorMeta,

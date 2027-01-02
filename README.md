@@ -30,44 +30,59 @@ depth of field / motion blur, TAA + spatial upscale.
 ## Usage
 
 ```rust
-use ephekta::ngpu::api::{
-    Device, Instance, RequestAdapterOptions, RuntimeDescriptor, TextureDesc,
-    TextureFlags, TextureFormat, TextureKind,
+use ephekta::ngpu::api::device::{
+    AdapterRequestDesc, Device, Instance, RuntimeDesc, SlotPolicy,
+};
+use ephekta::ngpu::api::resource::{
+    DirectInterpolatedKind, Extent2D, MipLevels, StorageFormat, TextureDesc, TextureFlags,
+    TextureFormat,
 };
 use ephekta::{Blend, ColorMeta, Ephekta, FrameDesc, LayerSource, Transform};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance = Instance::new()?;
-    let adapter = instance.request_adapter(&RequestAdapterOptions::default())?;
-    let (device, queue) = Device::new(
-        adapter.request_runtime(&RuntimeDescriptor::default())?,
-    )?;
-    let fx = Ephekta::new(&device, &queue)?;
+    let adapter = instance.request_adapter(&AdapterRequestDesc::default())?;
+    let runtime = adapter.request_runtime(&RuntimeDesc::default())?;
+    // ephekta types carry ngpu's device brand `'d`; everything
+    // lives inside `Device::with`.
+    Device::with(runtime, |device, queue| {
+        let fx = Ephekta::new(&device, &queue)?;
 
-    // A caller-owned ngpu texture (decoder output, uploaded image,
-    // ...); its color metadata travels with it.
-    let texture = device.create_texture(&TextureDesc {
-        label: Some("source"),
-        width: 1280,
-        height: 720,
-        format: TextureFormat::Rgba8Unorm,
-        kind: TextureKind::DirectInterpolated,
-        flags: TextureFlags::COPY_SRC,
-        mip_levels: 1,
-    })?;
-    let mut frame = fx.begin(FrameDesc::new([1920, 1080]))?;
-    frame.layer(
-        LayerSource::Rgba(&texture),
-        ColorMeta::srgb_full(),
-        Transform::fit_contain([1920, 1080], [1280.0, 720.0]),
-        Blend::Normal,
-        1.0,
-    )?;
-    // Submits without waiting; `out.texture()`, `out.meta()`, and
-    // `out.fence()` describe the finished frame.
-    let out = frame.finish()?;
-    out.wait(&fx)?;
-    Ok(())
+        // A caller-owned ngpu texture (decoder output, uploaded
+        // image, ...); its color metadata travels with it. Kinds
+        // are erased for ephekta storage with `erase_kind()`.
+        let texture = device
+            .create_texture(
+                SlotPolicy::Wait,
+                &TextureDesc {
+                    label: Some("source"),
+                    extent: Extent2D::new(
+                        std::num::NonZeroU32::new(1280).expect("nonzero"),
+                        std::num::NonZeroU32::new(720).expect("nonzero"),
+                    ),
+                    kind: DirectInterpolatedKind {
+                        format: StorageFormat::from_texture_format(TextureFormat::Rgba8Unorm)
+                            .expect("storage format"),
+                    },
+                    flags: TextureFlags::COPY_SRC,
+                    mip_levels: MipLevels::ONE,
+                },
+            )?
+            .erase_kind();
+        let mut frame = fx.begin(FrameDesc::new([1920, 1080]))?;
+        frame.layer(
+            LayerSource::Rgba(&texture),
+            ColorMeta::srgb_full(),
+            Transform::fit_contain([1920, 1080], [1280.0, 720.0]),
+            Blend::Normal,
+            1.0,
+        )?;
+        // Submits without waiting; `out.texture()`, `out.meta()`, and
+        // `out.fence()` describe the finished frame.
+        let out = frame.finish()?;
+        out.wait(&fx)?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?
 }
 ```
 

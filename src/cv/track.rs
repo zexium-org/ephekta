@@ -17,7 +17,8 @@
 
 use std::time::Duration;
 
-use ngpu::api::{Access, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use super::GrayImage;
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -168,7 +169,7 @@ pub const fn usable_levels(size: [u32; 2], params: &TrackParams) -> u32 {
     levels
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Track points from `prev` to `next` with pyramidal
     /// Lucas-Kanade. `points` are base-level pixel coordinates
     /// in `prev` (subpixel allowed, pixel centers at integer
@@ -189,8 +190,8 @@ impl Ephekta {
     /// readback failure otherwise.
     pub fn cv_track_points(
         &self,
-        prev: &GrayImage,
-        next: &GrayImage,
+        prev: &GrayImage<'d>,
+        next: &GrayImage<'d>,
         points: &[[f32; 2]],
         params: &TrackParams,
     ) -> Result<Vec<TrackedPoint>> {
@@ -206,20 +207,20 @@ impl Ephekta {
         let next_pyr = self.cv_gaussian_pyramid(next, levels)?;
         let count = u32::try_from(points.len()).unwrap_or(u32::MAX);
 
-        let points_buf = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-track-points"),
-            size: u64::from(count) * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
-        let state_buf = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-track-state"),
-            size: u64::from(count) * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let points_buf = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-track-points"),
+            u64::from(count) * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
+        let state_buf = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-track-state"),
+            u64::from(count) * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         // Initial guess: the point itself, in coarsest-level
         // coordinates; status alive, error unset.
         #[expect(
@@ -237,8 +238,8 @@ impl Ephekta {
                 raw_state.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.queue.write_buffer(&points_buf, 0, &raw_points)?;
-        self.queue.write_buffer(&state_buf, 0, &raw_state)?;
+        self.queue.write_buffer_sync(&points_buf, 0, &raw_points)?;
+        self.queue.write_buffer_sync(&state_buf, 0, &raw_state)?;
 
         let points_id = points_buf
             .bindless_id(ResourceAccess::Read)
@@ -246,7 +247,7 @@ impl Ephekta {
         let state_id = state_buf
             .bindless_id(ResourceAccess::ReadWrite)
             .ok_or(Error::MissingBindlessId("cv track state"))?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-lk"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-lk"));
         self.record_track_levels(
             &mut encoder,
             &prev_pyr,
@@ -285,13 +286,13 @@ impl Ephekta {
     )]
     fn record_track_levels(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        prev_pyr: &[GrayImage],
-        next_pyr: &[GrayImage],
-        points_buf: &ngpu::api::Buffer,
-        state_buf: &ngpu::api::Buffer,
-        points_id: ngpu::api::BindlessId,
-        state_id: ngpu::api::BindlessId,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        prev_pyr: &[GrayImage<'d>],
+        next_pyr: &[GrayImage<'d>],
+        points_buf: &crate::gpu::Buffer<'d>,
+        state_buf: &crate::gpu::Buffer<'d>,
+        points_id: crate::gpu::BindlessId<'d>,
+        state_id: crate::gpu::BindlessId<'d>,
         count: u32,
         params: &TrackParams,
     ) -> Result<()> {
@@ -313,11 +314,11 @@ impl Ephekta {
                 .texture
                 .bindless_id(ResourceAccess::Read, 0)
                 .ok_or(Error::MissingBindlessId("cv track next"))?;
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-lk"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-cv-lk"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[prev_id, next_id, points_id, state_id],
-                &[
+                ngpu::api::encoder::PushWords::new([
                     w,
                     h,
                     count,
@@ -326,15 +327,19 @@ impl Ephekta {
                     params.max_iterations,
                     params.epsilon.to_bits(),
                     params.min_eigen_threshold.to_bits(),
-                ],
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&prev_level.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::texture(&next_level.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(points_buf, Access::READ),
-                ResourceUse::buffer(state_buf, Access::READ | Access::WRITE),
+                ResourceUse::texture(&prev_level.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(&next_level.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(points_buf, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(state_buf, BufferUse::COMPUTE_STORAGE_WRITE),
             ]);
-            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(count.div_ceil(64))?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         Ok(())
     }

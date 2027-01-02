@@ -7,32 +7,33 @@
 use ephekta::Ephekta;
 use ephekta::cv::reference::{self, TsdfGrid};
 use ephekta::cv::{DepthIntrinsics, GrayImage, RaycastParams};
-use ephekta::ngpu::api::{
-    Device, Queue, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat, TextureKind,
-};
+use ephekta::ngpu::api::device::{Device, Queue};
+use ephekta::ngpu::api::resource::{TextureDataLayout, TextureFlags, TextureFormat, TextureKind};
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
+#[path = "common/texture.rs"]
+mod common_texture;
+use common_texture::create_texture;
 
-fn upload_gray(
-    fx: &Ephekta,
-    device: &Device,
-    queue: &Queue,
+fn upload_gray<'d>(
+    fx: &Ephekta<'d>,
+    device: &Device<'d>,
+    queue: &Queue<'d>,
     size: [u32; 2],
     gray: &[f32],
-) -> GrayImage {
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-cv-depth-test"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+) -> GrayImage<'d> {
+    let texture = create_texture(
+        device,
+        Some("ephekta-cv-depth-test"),
+        [size[0], size[1]],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::with_capacity(gray.len() * 16);
     for v in gray {
         for channel in [*v, *v, *v, 1.0] {
@@ -40,7 +41,7 @@ fn upload_gray(
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {
@@ -107,31 +108,32 @@ fn reference_depth_known_values() {
 
 #[test]
 fn depth_mask_and_invalidate_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [64, 48];
-    let depth = depth_scene(size);
-    let src = upload_gray(&fx, &device, &queue, size, &depth);
-    for (abs, rel, min_valid) in [(0.04, 0.025, 4), (0.1, 0.0, 9), (0.0, 0.5, 1)] {
-        let mask = fx
-            .cv_depth_flying_pixel_mask(&src, abs, rel, min_valid)
-            .expect("mask");
-        let actual = mask.read_pixels(&fx).expect("read mask");
-        let expected = reference::depth_flying_pixel_mask(&depth, size, abs, rel, min_valid);
-        assert_close(&actual, &expected, 1e-6);
-        let cleaned = fx.cv_depth_invalidate(&src, &mask).expect("invalidate");
-        let actual = cleaned.read_pixels(&fx).expect("read cleaned");
-        let expected = reference::depth_invalidate(&depth, &expected);
-        assert_close(&actual, &expected, 1e-5);
-    }
-    // Invalid parameters are rejected, not silently applied.
-    assert!(
-        fx.cv_depth_flying_pixel_mask(&src, f32::NAN, 0.1, 4)
-            .is_err()
-    );
-    assert!(fx.cv_depth_flying_pixel_mask(&src, 0.1, -0.1, 4).is_err());
-    let small = upload_gray(&fx, &device, &queue, [4, 4], &[1.0; 16]);
-    assert!(fx.cv_depth_invalidate(&src, &small).is_err());
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [64, 48];
+        let depth = depth_scene(size);
+        let src = upload_gray(&fx, &device, &queue, size, &depth);
+        for (abs, rel, min_valid) in [(0.04, 0.025, 4), (0.1, 0.0, 9), (0.0, 0.5, 1)] {
+            let mask = fx
+                .cv_depth_flying_pixel_mask(&src, abs, rel, min_valid)
+                .expect("mask");
+            let actual = mask.read_pixels(&fx).expect("read mask");
+            let expected = reference::depth_flying_pixel_mask(&depth, size, abs, rel, min_valid);
+            assert_close(&actual, &expected, 1e-6);
+            let cleaned = fx.cv_depth_invalidate(&src, &mask).expect("invalidate");
+            let actual = cleaned.read_pixels(&fx).expect("read cleaned");
+            let expected = reference::depth_invalidate(&depth, &expected);
+            assert_close(&actual, &expected, 1e-5);
+        }
+        // Invalid parameters are rejected, not silently applied.
+        assert!(
+            fx.cv_depth_flying_pixel_mask(&src, f32::NAN, 0.1, 4)
+                .is_err()
+        );
+        assert!(fx.cv_depth_flying_pixel_mask(&src, 0.1, -0.1, 4).is_err());
+        let small = upload_gray(&fx, &device, &queue, [4, 4], &[1.0; 16]);
+        assert!(fx.cv_depth_invalidate(&src, &small).is_err());
+    });
 }
 
 const IDENTITY: [f32; 12] = [
@@ -188,122 +190,124 @@ fn reference_tsdf_known_values() {
 
 #[test]
 fn tsdf_integrate_and_raycast_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [64, 48];
-    let depth = vec![1.0f32; (size[0] * size[1]) as usize];
-    let src = upload_gray(&fx, &device, &queue, size, &depth);
-    let intrinsics = DepthIntrinsics::new(50.0, 50.0, 31.5, 23.5);
-    let grid = TsdfGrid::new([32, 24, 16], 0.05, [-0.8, -0.6, 0.4], 0.15);
-    let volume = fx
-        .cv_tsdf_volume(grid.dims, grid.voxel_size, grid.origin, grid.truncation)
-        .expect("volume");
-    // Two views: identity, then the sensor shifted +0.1 m in
-    // x (sensor_from_volume translates by -0.1).
-    let shifted = [
-        1.0, 0.0, 0.0, -0.1, //
-        0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0,
-    ];
-    let mut expected_voxels = vec![[0.0f32; 2]; grid.voxel_count()];
-    for pose in [IDENTITY, shifted] {
-        fx.cv_tsdf_integrate(&volume, &src, intrinsics, pose, [0.1, 5.0], 10)
-            .expect("integrate");
-        reference::tsdf_integrate(
-            &mut expected_voxels,
-            &grid,
-            &depth,
-            size,
-            intrinsics,
-            pose,
-            [0.1, 5.0],
-            10,
-        );
-    }
-    let actual_voxels = volume.read_voxels(&fx).expect("read voxels");
-    assert_eq!(actual_voxels.len(), expected_voxels.len());
-    for (i, (a, e)) in actual_voxels.iter().zip(&expected_voxels).enumerate() {
-        assert!(
-            (a[0] - e[0]).abs() < 1e-5 && (a[1] - e[1]).abs() < 1e-6,
-            "voxel {i}: {a:?} vs {e:?}"
-        );
-    }
-    // Raycast from the shifted sensor position.
-    let view = [
-        1.0, 0.0, 0.0, 0.1, //
-        0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0,
-    ];
-    let params = RaycastParams::new(0.1, 2.0);
-    let maps = fx
-        .cv_tsdf_raycast(&volume, size, intrinsics, view, &params)
-        .expect("raycast");
-    let (expected_depth, expected_normals) =
-        reference::tsdf_raycast(&expected_voxels, &grid, size, intrinsics, view, &params);
-    let actual_depth = maps.depth.read_pixels(&fx).expect("read depth");
-    assert_close(&actual_depth, &expected_depth, 1e-5);
-    let actual_normals = maps.read_normals(&fx).expect("read normals");
-    assert_eq!(actual_normals.len(), expected_normals.len());
-    for (i, (a, e)) in actual_normals.iter().zip(&expected_normals).enumerate() {
-        for c in 0..4 {
-            assert!(
-                (a[c] - e[c]).abs() < 1e-5,
-                "normal {i} ch {c}: {a:?} vs {e:?}"
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [64, 48];
+        let depth = vec![1.0f32; (size[0] * size[1]) as usize];
+        let src = upload_gray(&fx, &device, &queue, size, &depth);
+        let intrinsics = DepthIntrinsics::new(50.0, 50.0, 31.5, 23.5);
+        let grid = TsdfGrid::new([32, 24, 16], 0.05, [-0.8, -0.6, 0.4], 0.15);
+        let volume = fx
+            .cv_tsdf_volume(grid.dims, grid.voxel_size, grid.origin, grid.truncation)
+            .expect("volume");
+        // Two views: identity, then the sensor shifted +0.1 m in
+        // x (sensor_from_volume translates by -0.1).
+        let shifted = [
+            1.0, 0.0, 0.0, -0.1, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        let mut expected_voxels = vec![[0.0f32; 2]; grid.voxel_count()];
+        for pose in [IDENTITY, shifted] {
+            fx.cv_tsdf_integrate(&volume, &src, intrinsics, pose, [0.1, 5.0], 10)
+                .expect("integrate");
+            reference::tsdf_integrate(
+                &mut expected_voxels,
+                &grid,
+                &depth,
+                size,
+                intrinsics,
+                pose,
+                [0.1, 5.0],
+                10,
             );
         }
-    }
-    let centre = (24 * 64 + 32) as usize;
-    assert!((actual_depth[centre] - 1.0).abs() < 0.05);
-    assert!(actual_normals[centre][2] < -0.9);
+        let actual_voxels = volume.read_voxels(&fx).expect("read voxels");
+        assert_eq!(actual_voxels.len(), expected_voxels.len());
+        for (i, (a, e)) in actual_voxels.iter().zip(&expected_voxels).enumerate() {
+            assert!(
+                (a[0] - e[0]).abs() < 1e-5 && (a[1] - e[1]).abs() < 1e-6,
+                "voxel {i}: {a:?} vs {e:?}"
+            );
+        }
+        // Raycast from the shifted sensor position.
+        let view = [
+            1.0, 0.0, 0.0, 0.1, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        let params = RaycastParams::new(0.1, 2.0);
+        let maps = fx
+            .cv_tsdf_raycast(&volume, size, intrinsics, view, &params)
+            .expect("raycast");
+        let (expected_depth, expected_normals) =
+            reference::tsdf_raycast(&expected_voxels, &grid, size, intrinsics, view, &params);
+        let actual_depth = maps.depth.read_pixels(&fx).expect("read depth");
+        assert_close(&actual_depth, &expected_depth, 1e-5);
+        let actual_normals = maps.read_normals(&fx).expect("read normals");
+        assert_eq!(actual_normals.len(), expected_normals.len());
+        for (i, (a, e)) in actual_normals.iter().zip(&expected_normals).enumerate() {
+            for c in 0..4 {
+                assert!(
+                    (a[c] - e[c]).abs() < 1e-5,
+                    "normal {i} ch {c}: {a:?} vs {e:?}"
+                );
+            }
+        }
+        let centre = (24 * 64 + 32) as usize;
+        assert!((actual_depth[centre] - 1.0).abs() < 0.05);
+        assert!(actual_normals[centre][2] < -0.9);
+    });
 }
 
 #[test]
 fn tsdf_invalid_parameters_are_rejected() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [64, 48];
-    let depth = vec![1.0f32; (size[0] * size[1]) as usize];
-    let src = upload_gray(&fx, &device, &queue, size, &depth);
-    let intrinsics = DepthIntrinsics::new(50.0, 50.0, 31.5, 23.5);
-    let volume = fx
-        .cv_tsdf_volume([4, 4, 4], 0.05, [0.0; 3], 0.15)
-        .expect("volume");
-    // Invalid parameters are rejected.
-    assert!(fx.cv_tsdf_volume([0, 4, 4], 0.05, [0.0; 3], 0.15).is_err());
-    assert!(
-        fx.cv_tsdf_volume([512, 512, 512], 0.05, [0.0; 3], 0.15)
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [64, 48];
+        let depth = vec![1.0f32; (size[0] * size[1]) as usize];
+        let src = upload_gray(&fx, &device, &queue, size, &depth);
+        let intrinsics = DepthIntrinsics::new(50.0, 50.0, 31.5, 23.5);
+        let volume = fx
+            .cv_tsdf_volume([4, 4, 4], 0.05, [0.0; 3], 0.15)
+            .expect("volume");
+        // Invalid parameters are rejected.
+        assert!(fx.cv_tsdf_volume([0, 4, 4], 0.05, [0.0; 3], 0.15).is_err());
+        assert!(
+            fx.cv_tsdf_volume([512, 512, 512], 0.05, [0.0; 3], 0.15)
+                .is_err()
+        );
+        assert!(fx.cv_tsdf_volume([4, 4, 4], -0.05, [0.0; 3], 0.15).is_err());
+        assert!(
+            fx.cv_tsdf_integrate(
+                &volume,
+                &src,
+                DepthIntrinsics::new(0.0, 50.0, 0.0, 0.0),
+                IDENTITY,
+                [0.1, 5.0],
+                10,
+            )
             .is_err()
-    );
-    assert!(fx.cv_tsdf_volume([4, 4, 4], -0.05, [0.0; 3], 0.15).is_err());
-    assert!(
-        fx.cv_tsdf_integrate(
-            &volume,
-            &src,
-            DepthIntrinsics::new(0.0, 50.0, 0.0, 0.0),
-            IDENTITY,
-            [0.1, 5.0],
-            10,
-        )
-        .is_err()
-    );
-    let mut bad_pose = IDENTITY;
-    bad_pose[3] = f32::NAN;
-    assert!(
-        fx.cv_tsdf_integrate(&volume, &src, intrinsics, bad_pose, [0.1, 5.0], 10)
+        );
+        let mut bad_pose = IDENTITY;
+        bad_pose[3] = f32::NAN;
+        assert!(
+            fx.cv_tsdf_integrate(&volume, &src, intrinsics, bad_pose, [0.1, 5.0], 10)
+                .is_err()
+        );
+        assert!(
+            fx.cv_tsdf_integrate(&volume, &src, intrinsics, IDENTITY, [0.1, 5.0], 0)
+                .is_err()
+        );
+        assert!(
+            fx.cv_tsdf_raycast(
+                &volume,
+                size,
+                intrinsics,
+                IDENTITY,
+                &RaycastParams::new(2.0, 1.0),
+            )
             .is_err()
-    );
-    assert!(
-        fx.cv_tsdf_integrate(&volume, &src, intrinsics, IDENTITY, [0.1, 5.0], 0)
-            .is_err()
-    );
-    assert!(
-        fx.cv_tsdf_raycast(
-            &volume,
-            size,
-            intrinsics,
-            IDENTITY,
-            &RaycastParams::new(2.0, 1.0),
-        )
-        .is_err()
-    );
+        );
+    });
 }

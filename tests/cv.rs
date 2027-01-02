@@ -5,14 +5,15 @@
 
 use ephekta::Ephekta;
 use ephekta::cv::reference;
-use ephekta::ngpu::api::{
-    Device, Queue, Texture, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat,
-    TextureKind,
-};
+use ephekta::ngpu::api::device::{Device, Queue};
+use ephekta::ngpu::api::resource::{TextureDataLayout, TextureFlags, TextureFormat, TextureKind};
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
+#[path = "common/texture.rs"]
+mod common_texture;
+use common_texture::{Texture, create_texture};
 
 fn pattern(size: [u32; 2]) -> Vec<[f32; 4]> {
     (0..size[0] * size[1])
@@ -29,18 +30,22 @@ fn pattern(size: [u32; 2]) -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn upload(device: &Device, queue: &Queue, size: [u32; 2], pixels: &[[f32; 4]]) -> Texture {
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-cv-test-pattern"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+fn upload<'d>(
+    device: &Device<'d>,
+    queue: &Queue<'d>,
+    size: [u32; 2],
+    pixels: &[[f32; 4]],
+) -> Texture<'d> {
+    let texture = create_texture(
+        device,
+        Some("ephekta-cv-test-pattern"),
+        [size[0], size[1]],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::with_capacity(pixels.len() * 16);
     for px in pixels {
         for v in px {
@@ -48,7 +53,7 @@ fn upload(device: &Device, queue: &Queue, size: [u32; 2], pixels: &[[f32; 4]]) -
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {
@@ -94,40 +99,41 @@ fn reference_known_values() {
 
 #[test]
 fn gray_resize_pyramid_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [37, 23];
-    let pixels = pattern(size);
-    let texture = upload(&device, &queue, size, &pixels);
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [37, 23];
+        let pixels = pattern(size);
+        let texture = upload(&device, &queue, size, &pixels);
 
-    let gray = fx.cv_gray(&texture).expect("gray");
-    assert_eq!(gray.size(), size);
-    let expected_gray = reference::gray(&pixels);
-    assert_close(
-        &gray.read_pixels(&fx).expect("readback"),
-        &expected_gray,
-        1e-5,
-    );
+        let gray = fx.cv_gray(&texture).expect("gray");
+        assert_eq!(gray.size(), size);
+        let expected_gray = reference::gray(&pixels);
+        assert_close(
+            &gray.read_pixels(&fx).expect("readback"),
+            &expected_gray,
+            1e-5,
+        );
 
-    let resized = fx.cv_resize_gray(&gray, [19, 11]).expect("resize");
-    assert_eq!(resized.size(), [19, 11]);
-    assert_close(
-        &resized.read_pixels(&fx).expect("readback"),
-        &reference::resize_bilinear(&expected_gray, size, [19, 11]),
-        1e-5,
-    );
+        let resized = fx.cv_resize_gray(&gray, [19, 11]).expect("resize");
+        assert_eq!(resized.size(), [19, 11]);
+        assert_close(
+            &resized.read_pixels(&fx).expect("readback"),
+            &reference::resize_bilinear(&expected_gray, size, [19, 11]),
+            1e-5,
+        );
 
-    let pyramid = fx.cv_gaussian_pyramid(&gray, 4).expect("pyramid");
-    let sizes: Vec<[u32; 2]> = pyramid.iter().map(ephekta::cv::GrayImage::size).collect();
-    assert_eq!(sizes, [[37, 23], [19, 12], [10, 6], [5, 3]]);
-    let mut expected = expected_gray;
-    let mut expected_size = size;
-    for level in &pyramid[1..] {
-        let (next, next_size) = reference::pyr_down(&expected, expected_size);
-        expected = next;
-        expected_size = next_size;
-        assert_close(&level.read_pixels(&fx).expect("readback"), &expected, 1e-5);
-    }
+        let pyramid = fx.cv_gaussian_pyramid(&gray, 4).expect("pyramid");
+        let sizes: Vec<[u32; 2]> = pyramid.iter().map(ephekta::cv::GrayImage::size).collect();
+        assert_eq!(sizes, [[37, 23], [19, 12], [10, 6], [5, 3]]);
+        let mut expected = expected_gray;
+        let mut expected_size = size;
+        for level in &pyramid[1..] {
+            let (next, next_size) = reference::pyr_down(&expected, expected_size);
+            expected = next;
+            expected_size = next_size;
+            assert_close(&level.read_pixels(&fx).expect("readback"), &expected, 1e-5);
+        }
+    });
 }
 
 fn squares(size: [u32; 2]) -> Vec<[f32; 4]> {
@@ -199,61 +205,64 @@ fn reference_detection_known_values() {
 
 #[test]
 fn fast_harris_and_detect_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [64, 48];
-    let pixels = squares(size);
-    let texture = upload(&device, &queue, size, &pixels);
-    let gray = fx.cv_gray(&texture).expect("gray");
-    let expected_gray = reference::gray(&pixels);
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [64, 48];
+        let pixels = squares(size);
+        let texture = upload(&device, &queue, size, &pixels);
+        let gray = fx.cv_gray(&texture).expect("gray");
+        let expected_gray = reference::gray(&pixels);
 
-    let fast = fx.cv_fast_response(&gray, 0.2, 9).expect("fast");
-    let fast_pixels = fast.read_pixels(&fx).expect("readback");
-    assert_close(
-        &fast_pixels,
-        &reference::fast_response(&expected_gray, size, 0.2, 9),
-        1e-5,
-    );
+        let fast = fx.cv_fast_response(&gray, 0.2, 9).expect("fast");
+        let fast_pixels = fast.read_pixels(&fx).expect("readback");
+        assert_close(
+            &fast_pixels,
+            &reference::fast_response(&expected_gray, size, 0.2, 9),
+            1e-5,
+        );
 
-    let harris = fx.cv_harris_response(&gray, 0.04).expect("harris");
-    let harris_pixels = harris.read_pixels(&fx).expect("readback");
-    assert_close(
-        &harris_pixels,
-        &reference::harris_response(&expected_gray, size, 0.04),
-        1e-6,
-    );
+        let harris = fx.cv_harris_response(&gray, 0.04).expect("harris");
+        let harris_pixels = harris.read_pixels(&fx).expect("readback");
+        assert_close(
+            &harris_pixels,
+            &reference::harris_response(&expected_gray, size, 0.04),
+            1e-6,
+        );
 
-    // GPU NMS + top-k against the reference run on the exact
-    // response values the GPU produced.
-    for (map, pixels, threshold) in [(&fast, &fast_pixels, 1.0), (&harris, &harris_pixels, 1e-4)] {
-        let params = ephekta::cv::DetectParams::new(threshold, 100);
-        let points = fx.cv_detect_points(map, &params).expect("detect");
-        let expected = reference::detect(pixels, size, &params);
-        assert!(!points.is_empty(), "corners detected");
-        assert_eq!(points.len(), expected.len());
-        for (a, e) in points.iter().zip(&expected) {
-            assert_eq!([a.x, a.y], [e.x, e.y]);
-            assert!((a.response - e.response).abs() < 1e-6);
+        // GPU NMS + top-k against the reference run on the exact
+        // response values the GPU produced.
+        for (map, pixels, threshold) in
+            [(&fast, &fast_pixels, 1.0), (&harris, &harris_pixels, 1e-4)]
+        {
+            let params = ephekta::cv::DetectParams::new(threshold, 100);
+            let points = fx.cv_detect_points(map, &params).expect("detect");
+            let expected = reference::detect(pixels, size, &params);
+            assert!(!points.is_empty(), "corners detected");
+            assert_eq!(points.len(), expected.len());
+            for (a, e) in points.iter().zip(&expected) {
+                assert_eq!([a.x, a.y], [e.x, e.y]);
+                assert!((a.response - e.response).abs() < 1e-6);
+            }
+            // Top-k truncation keeps the strongest prefix.
+            let top3 = fx
+                .cv_detect_points(map, &ephekta::cv::DetectParams::new(threshold, 3))
+                .expect("detect top3");
+            assert_eq!(top3.len(), 3.min(points.len()));
+            assert_eq!([top3[0].x, top3[0].y], [points[0].x, points[0].y]);
         }
-        // Top-k truncation keeps the strongest prefix.
-        let top3 = fx
-            .cv_detect_points(map, &ephekta::cv::DetectParams::new(threshold, 3))
-            .expect("detect top3");
-        assert_eq!(top3.len(), 3.min(points.len()));
-        assert_eq!([top3[0].x, top3[0].y], [points[0].x, points[0].y]);
-    }
 
-    // Invalid parameters are rejected, not panics.
-    assert!(fx.cv_fast_response(&gray, 0.0, 9).is_err());
-    assert!(fx.cv_fast_response(&gray, 0.2, 17).is_err());
-    assert!(fx.cv_harris_response(&gray, f32::NAN).is_err());
-    assert!(
-        fx.cv_detect_points(
-            &fast,
-            &ephekta::cv::DetectParams::new(1.0, 10).with_radius(0)
-        )
-        .is_err()
-    );
+        // Invalid parameters are rejected, not panics.
+        assert!(fx.cv_fast_response(&gray, 0.0, 9).is_err());
+        assert!(fx.cv_fast_response(&gray, 0.2, 17).is_err());
+        assert!(fx.cv_harris_response(&gray, f32::NAN).is_err());
+        assert!(
+            fx.cv_detect_points(
+                &fast,
+                &ephekta::cv::DetectParams::new(1.0, 10).with_radius(0)
+            )
+            .is_err()
+        );
+    });
 }
 
 /// Smooth synthetic texture: sinusoids plus Gaussian bumps, so
@@ -344,54 +353,55 @@ fn reference_tracking_known_translation() {
 
 #[test]
 fn tracking_matches_known_translation() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [192, 144];
-    let points = track_points_grid();
-    let params = ephekta::cv::TrackParams::new();
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [192, 144];
+        let points = track_points_grid();
+        let params = ephekta::cv::TrackParams::new();
 
-    let to_rgba =
-        |gray: &[f32]| -> Vec<[f32; 4]> { gray.iter().map(|v| [*v, *v, *v, 1.0]).collect() };
-    let prev_gray = translated(size, [0.0, 0.0]);
-    let prev = fx
-        .cv_gray(&upload(&device, &queue, size, &to_rgba(&prev_gray)))
-        .expect("gray prev");
+        let to_rgba =
+            |gray: &[f32]| -> Vec<[f32; 4]> { gray.iter().map(|v| [*v, *v, *v, 1.0]).collect() };
+        let prev_gray = translated(size, [0.0, 0.0]);
+        let prev = fx
+            .cv_gray(&upload(&device, &queue, size, &to_rgba(&prev_gray)))
+            .expect("gray prev");
 
-    for shift in [[3.4, -2.3], [12.7, 8.2]] {
-        let next_gray = translated(size, shift);
-        let next = fx
-            .cv_gray(&upload(&device, &queue, size, &to_rgba(&next_gray)))
-            .expect("gray next");
-        let tracked = fx
-            .cv_track_points(&prev, &next, &points, &params)
-            .expect("track");
-        assert_tracked(&tracked, &points, shift);
-        // And against the CPU reference on the same images.
-        let expected = reference::track_points(&prev_gray, &next_gray, size, &points, &params);
-        for (actual, reference) in tracked.iter().zip(&expected) {
-            assert_eq!(actual.status, reference.status);
-            let delta = (actual.position[0] - reference.position[0])
-                .hypot(actual.position[1] - reference.position[1]);
-            assert!(delta < 0.05, "GPU vs reference delta {delta}");
+        for shift in [[3.4, -2.3], [12.7, 8.2]] {
+            let next_gray = translated(size, shift);
+            let next = fx
+                .cv_gray(&upload(&device, &queue, size, &to_rgba(&next_gray)))
+                .expect("gray next");
+            let tracked = fx
+                .cv_track_points(&prev, &next, &points, &params)
+                .expect("track");
+            assert_tracked(&tracked, &points, shift);
+            // And against the CPU reference on the same images.
+            let expected = reference::track_points(&prev_gray, &next_gray, size, &points, &params);
+            for (actual, reference) in tracked.iter().zip(&expected) {
+                assert_eq!(actual.status, reference.status);
+                let delta = (actual.position[0] - reference.position[0])
+                    .hypot(actual.position[1] - reference.position[1]);
+                assert!(delta < 0.05, "GPU vs reference delta {delta}");
+            }
         }
-    }
 
-    // Empty input and invalid parameters.
-    assert_eq!(
-        fx.cv_track_points(&prev, &prev, &[], &params)
-            .expect("empty"),
-        [] as [ephekta::cv::TrackedPoint; 0]
-    );
-    assert!(
-        fx.cv_track_points(&prev, &prev, &points, &params.with_radius(0))
-            .is_err()
-    );
-    assert!(
-        fx.cv_track_points(&prev, &prev, &points, &params.with_radius(11))
-            .is_err()
-    );
-    assert!(
-        fx.cv_track_points(&prev, &prev, &points, &params.with_epsilon(f32::NAN))
-            .is_err()
-    );
+        // Empty input and invalid parameters.
+        assert_eq!(
+            fx.cv_track_points(&prev, &prev, &[], &params)
+                .expect("empty"),
+            [] as [ephekta::cv::TrackedPoint; 0]
+        );
+        assert!(
+            fx.cv_track_points(&prev, &prev, &points, &params.with_radius(0))
+                .is_err()
+        );
+        assert!(
+            fx.cv_track_points(&prev, &prev, &points, &params.with_radius(11))
+                .is_err()
+        );
+        assert!(
+            fx.cv_track_points(&prev, &prev, &points, &params.with_epsilon(f32::NAN))
+                .is_err()
+        );
+    });
 }

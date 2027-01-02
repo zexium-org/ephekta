@@ -7,13 +7,15 @@
 use ephekta::Ephekta;
 use ephekta::cv::GrayImage;
 use ephekta::cv::reference;
-use ephekta::ngpu::api::{
-    Device, Queue, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat, TextureKind,
-};
+use ephekta::ngpu::api::device::{Device, Queue};
+use ephekta::ngpu::api::resource::{TextureDataLayout, TextureFlags, TextureFormat, TextureKind};
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
+#[path = "common/texture.rs"]
+mod common_texture;
+use common_texture::create_texture;
 
 /// Gray values on exact 256 levels, pseudo-random order, so
 /// quantization is unambiguous on both sides.
@@ -28,24 +30,23 @@ fn pattern_gray(size: [u32; 2]) -> Vec<f32> {
         .collect()
 }
 
-fn upload_gray(
-    fx: &Ephekta,
-    device: &Device,
-    queue: &Queue,
+fn upload_gray<'d>(
+    fx: &Ephekta<'d>,
+    device: &Device<'d>,
+    queue: &Queue<'d>,
     size: [u32; 2],
     gray: &[f32],
-) -> GrayImage {
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-cv-enhance-test"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+) -> GrayImage<'d> {
+    let texture = create_texture(
+        device,
+        Some("ephekta-cv-enhance-test"),
+        [size[0], size[1]],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::with_capacity(gray.len() * 16);
     for v in gray {
         for channel in [*v, *v, *v, 1.0] {
@@ -53,7 +54,7 @@ fn upload_gray(
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {
@@ -140,91 +141,93 @@ fn reference_enhance_known_values() {
 
 #[test]
 fn histogram_equalize_clahe_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    for size in [[64, 48], [67, 43], [33, 9]] {
-        let gray = pattern_gray(size);
-        let image = upload_gray(&fx, &device, &queue, size, &gray);
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        for size in [[64, 48], [67, 43], [33, 9]] {
+            let gray = pattern_gray(size);
+            let image = upload_gray(&fx, &device, &queue, size, &gray);
 
-        for bins in [256, 64, 10, 1] {
-            assert_eq!(
-                fx.cv_histogram(&image, bins).expect("histogram"),
-                reference::histogram(&gray, bins),
-                "{size:?} bins={bins}"
-            );
-        }
-
-        let equalized = fx.cv_equalize_hist(&image).expect("equalize");
-        assert_close(
-            &equalized.read_pixels(&fx).expect("readback"),
-            &reference::equalize_hist(&gray),
-            1e-6,
-        );
-
-        for grid in [[8, 8], [4, 3], [1, 1]] {
-            for clip in [40.0, 2.5, 0.0] {
-                let clahe = fx.cv_clahe(&image, clip, grid).expect("clahe");
-                assert_close(
-                    &clahe.read_pixels(&fx).expect("readback"),
-                    &reference::clahe(&gray, size, clip, grid),
-                    1e-6,
+            for bins in [256, 64, 10, 1] {
+                assert_eq!(
+                    fx.cv_histogram(&image, bins).expect("histogram"),
+                    reference::histogram(&gray, bins),
+                    "{size:?} bins={bins}"
                 );
             }
-        }
-    }
 
-    // Invalid parameters are rejected, not silently clamped.
-    let gray = pattern_gray([8, 8]);
-    let image = upload_gray(&fx, &device, &queue, [8, 8], &gray);
-    assert!(fx.cv_histogram(&image, 0).is_err());
-    assert!(fx.cv_histogram(&image, 257).is_err());
-    assert!(fx.cv_clahe(&image, 40.0, [0, 8]).is_err());
-    assert!(fx.cv_clahe(&image, f64::NAN, [8, 8]).is_err());
-    assert!(fx.cv_canny(&image, f32::NAN, 150.0, false).is_err());
+            let equalized = fx.cv_equalize_hist(&image).expect("equalize");
+            assert_close(
+                &equalized.read_pixels(&fx).expect("readback"),
+                &reference::equalize_hist(&gray),
+                1e-6,
+            );
+
+            for grid in [[8, 8], [4, 3], [1, 1]] {
+                for clip in [40.0, 2.5, 0.0] {
+                    let clahe = fx.cv_clahe(&image, clip, grid).expect("clahe");
+                    assert_close(
+                        &clahe.read_pixels(&fx).expect("readback"),
+                        &reference::clahe(&gray, size, clip, grid),
+                        1e-6,
+                    );
+                }
+            }
+        }
+
+        // Invalid parameters are rejected, not silently clamped.
+        let gray = pattern_gray([8, 8]);
+        let image = upload_gray(&fx, &device, &queue, [8, 8], &gray);
+        assert!(fx.cv_histogram(&image, 0).is_err());
+        assert!(fx.cv_histogram(&image, 257).is_err());
+        assert!(fx.cv_clahe(&image, 40.0, [0, 8]).is_err());
+        assert!(fx.cv_clahe(&image, f64::NAN, [8, 8]).is_err());
+        assert!(fx.cv_canny(&image, f32::NAN, 150.0, false).is_err());
+    });
 }
 
 #[test]
 fn canny_matches_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    for size in [[64, 48], [67, 43], [16, 16]] {
-        let gray = pattern_gray(size);
-        let image = upload_gray(&fx, &device, &queue, size, &gray);
-        for (low, high, l2) in [
-            (50.0, 150.0, false),
-            (20.0, 60.0, false),
-            (50.0, 150.0, true),
-            (150.0, 50.0, false), // reversed: swapped
-        ] {
-            let edges = fx.cv_canny(&image, low, high, l2).expect("canny");
-            assert_close(
-                &edges.read_pixels(&fx).expect("readback"),
-                &reference::canny(&gray, size, low, high, l2),
-                1e-6,
-            );
-        }
-    }
-
-    // Structured step plus a weak segment that only survives
-    // through hysteresis reachability from the strong part.
-    let size = [48, 32];
-    let gray: Vec<f32> = (0..size[0] * size[1])
-        .map(|i| {
-            let (x, y) = (i % size[0], i / size[0]);
-            if x < 24 {
-                0.1
-            } else if y < 16 {
-                0.9 // strong step
-            } else {
-                0.35 // weak step, connected to the strong one
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        for size in [[64, 48], [67, 43], [16, 16]] {
+            let gray = pattern_gray(size);
+            let image = upload_gray(&fx, &device, &queue, size, &gray);
+            for (low, high, l2) in [
+                (50.0, 150.0, false),
+                (20.0, 60.0, false),
+                (50.0, 150.0, true),
+                (150.0, 50.0, false), // reversed: swapped
+            ] {
+                let edges = fx.cv_canny(&image, low, high, l2).expect("canny");
+                assert_close(
+                    &edges.read_pixels(&fx).expect("readback"),
+                    &reference::canny(&gray, size, low, high, l2),
+                    1e-6,
+                );
             }
-        })
-        .collect();
-    let image = upload_gray(&fx, &device, &queue, size, &gray);
-    let edges = fx.cv_canny(&image, 100.0, 400.0, false).expect("canny");
-    assert_close(
-        &edges.read_pixels(&fx).expect("readback"),
-        &reference::canny(&gray, size, 100.0, 400.0, false),
-        1e-6,
-    );
+        }
+
+        // Structured step plus a weak segment that only survives
+        // through hysteresis reachability from the strong part.
+        let size = [48, 32];
+        let gray: Vec<f32> = (0..size[0] * size[1])
+            .map(|i| {
+                let (x, y) = (i % size[0], i / size[0]);
+                if x < 24 {
+                    0.1
+                } else if y < 16 {
+                    0.9 // strong step
+                } else {
+                    0.35 // weak step, connected to the strong one
+                }
+            })
+            .collect();
+        let image = upload_gray(&fx, &device, &queue, size, &gray);
+        let edges = fx.cv_canny(&image, 100.0, 400.0, false).expect("canny");
+        assert_close(
+            &edges.read_pixels(&fx).expect("readback"),
+            &reference::canny(&gray, size, 100.0, 400.0, false),
+            1e-6,
+        );
+    });
 }

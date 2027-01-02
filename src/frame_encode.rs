@@ -1,21 +1,21 @@
+use crate::gpu::{Buffer, Texture};
 use crate::graph::Pass;
 use crate::{
     Error, Frame, Output, PipelineKind, PlanarOutputDesc, Range, Result, SCRATCH_POOL_BUDGET,
     ScratchBuffer, SharedTexture, SubmissionIndex, ToneMap, Transfer, WorkingSpace,
     chroma_siting_code, geometry, matrix_code, planar_plane_mode, primaries_code, transfer_code,
 };
-use ngpu::api::{
-    Access, Buffer, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse, Texture,
-};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
-impl Frame<'_> {
+impl<'d> Frame<'d, '_> {
     pub(crate) fn encode_output(
         &mut self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &SharedTexture,
-        working_read_id: ngpu::api::BindlessId,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: &SharedTexture<'d>,
+        working_read_id: crate::gpu::BindlessId<'d>,
         size: [u32; 2],
-    ) -> Result<SharedTexture> {
+    ) -> Result<SharedTexture<'d>> {
         let out = self.acquire("ephekta-output", size)?;
         self.encode_output_to(encoder, working, working_read_id, out.texture(), size)?;
         Ok(out)
@@ -26,10 +26,10 @@ impl Frame<'_> {
     /// destination is not the pooled working texture itself.
     pub(crate) fn encode_output_to(
         &mut self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &SharedTexture,
-        working_read_id: ngpu::api::BindlessId,
-        target: &Texture,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: &SharedTexture<'d>,
+        working_read_id: crate::gpu::BindlessId<'d>,
+        target: &Texture<'d>,
         size: [u32; 2],
     ) -> Result<()> {
         let [w, h] = size;
@@ -38,8 +38,8 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("output"))?;
         self.note_pass();
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-output"));
-        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Output)?);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-output"));
+        let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Output)?);
         let words = [
             w,
             h,
@@ -62,24 +62,31 @@ impl Frame<'_> {
                 WorkingSpace::Linear2020 => 1,
             },
         ];
-        pass.set_bindings(&[out_id, working_read_id], &words);
+        pass.set_bindings(
+            &[out_id, working_read_id],
+            ngpu::api::encoder::PushWords::new(words),
+        );
         pass.declare_uses(&[
-            ResourceUse::texture(target, Access::WRITE),
-            ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
+            ResourceUse::texture(target, TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(working.texture(), TextureUse::COMPUTE_SAMPLED_READ),
         ]);
         self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(w.div_ceil(16))?,
+            crate::gpu::workgroups(h.div_ceil(16))?,
+            crate::gpu::workgroups(1)?,
+        );
         Ok(())
     }
 
     /// Planar encode passes: one dispatch per plane into `planes`.
     pub(crate) fn encode_planar(
         &mut self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &SharedTexture,
-        working_read_id: ngpu::api::BindlessId,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: &SharedTexture<'d>,
+        working_read_id: crate::gpu::BindlessId<'d>,
         desc: PlanarOutputDesc,
-        planes: &[Texture],
+        planes: &[Texture<'d>],
         size: [u32; 2],
     ) -> Result<()> {
         self.graph.push(Pass::Output);
@@ -120,22 +127,29 @@ impl Frame<'_> {
             for word in words {
                 raw.extend_from_slice(&word.to_le_bytes());
             }
-            self.fx.queue.write_buffer(&params, 0, &raw)?;
+            self.fx.queue.write_buffer_sync(&params, 0, &raw)?;
             let plane_id = plane
                 .bindless_id(ResourceAccess::Write, 0)
                 .ok_or(Error::MissingBindlessId("planar plane"))?;
             let params_id = Self::buffer_id(&params, ResourceAccess::Read, "planar params")?;
             self.note_pass();
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-planar"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Planar)?);
-            pass.set_bindings(&[plane_id, working_read_id, params_id], &[]);
+            let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-planar"));
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Planar)?);
+            pass.set_bindings(
+                &[plane_id, working_read_id, params_id],
+                ngpu::api::encoder::PushWords::EMPTY,
+            );
             pass.declare_uses(&[
-                ResourceUse::texture(plane, Access::WRITE),
-                ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&params, Access::READ),
+                ResourceUse::texture(plane, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(working.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&params, BufferUse::COMPUTE_STORAGE_READ),
             ]);
             self.note_dispatch(plane.width().div_ceil(16), plane.height().div_ceil(16), 1);
-            pass.dispatch_workgroups(plane.width().div_ceil(16), plane.height().div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(plane.width().div_ceil(16))?,
+                crate::gpu::workgroups(plane.height().div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         Ok(())
     }
@@ -151,7 +165,7 @@ impl Frame<'_> {
         label: &'static str,
         bytes: u64,
         stride: u32,
-    ) -> Result<Buffer> {
+    ) -> Result<Buffer<'d>> {
         let bytes = bytes.max(16);
         let reused = {
             let mut pool = self.fx.scratch_pool.borrow_mut();
@@ -172,13 +186,13 @@ impl Frame<'_> {
         let (buffer, created) = match reused {
             Some(buffer) => (buffer, false),
             None => (
-                self.fx.device.create_buffer(&BufferDesc {
-                    label: Some(label),
-                    size: bytes,
-                    kind: BufferKind::Scattered,
-                    element_stride: Some(stride),
-                    flags: BufferFlags::COPY_SRC,
-                })?,
+                crate::gpu::create_buffer(
+                    &self.fx.device,
+                    Some(label),
+                    bytes,
+                    stride,
+                    BufferUsage::COPY_SRC,
+                )?,
                 true,
             ),
         };
@@ -202,7 +216,7 @@ impl Frame<'_> {
 
     /// Return this frame's scratch buffers to the pool after submit,
     /// tagged with `fence` so reuse waits for GPU completion.
-    pub(crate) fn release_scratch(&self, fence: SubmissionIndex) {
+    pub(crate) fn release_scratch(&self, fence: SubmissionIndex<'d>) {
         let mut pool = self.fx.scratch_pool.borrow_mut();
         for mut entry in self.scratch.borrow_mut().drain(..) {
             entry.last_use = Some(fence);
@@ -223,10 +237,10 @@ impl Frame<'_> {
     }
 
     pub(crate) fn buffer_id(
-        buffer: &ngpu::api::Buffer,
+        buffer: &crate::gpu::Buffer<'d>,
         access: ResourceAccess,
         label: &'static str,
-    ) -> Result<ngpu::api::BindlessId> {
+    ) -> Result<crate::gpu::BindlessId<'d>> {
         buffer
             .bindless_id(access)
             .ok_or(Error::MissingBindlessId(label))
@@ -235,9 +249,9 @@ impl Frame<'_> {
     #[expect(clippy::too_many_lines)]
     pub(crate) fn encode_geometry(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &SharedTexture,
-        batch: &geometry::InstanceBatch,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: &SharedTexture<'d>,
+        batch: &geometry::InstanceBatch<'d>,
     ) -> Result<()> {
         let [w, h] = [working.texture().width(), working.texture().height()];
         let count = u32::try_from(batch.instances.len()).map_err(|_| Error::InvalidInstance)?;
@@ -259,7 +273,7 @@ impl Frame<'_> {
                 }
             }
         }
-        self.fx.queue.write_buffer(&instances, 0, &packed)?;
+        self.fx.queue.write_buffer_sync(&instances, 0, &packed)?;
         let visible = self.storage_buffer("ephekta-visible", u64::from(count) * 4, 4)?;
         let counter = self.storage_buffer("ephekta-counter", 4, 4)?;
         let tile_count = self.storage_buffer("ephekta-tile-count", u64::from(tiles) * 4, 4)?;
@@ -276,62 +290,87 @@ impl Frame<'_> {
         let list_id = Self::buffer_id(&tile_list, ResourceAccess::ReadWrite, "tile list")?;
         let groups = count.div_ceil(64);
 
-        encoder.clear_buffer(&counter, 0, None);
-        encoder.clear_buffer(&tile_count, 0, None);
+        crate::gpu::clear_buffer(&mut *encoder, &counter)?;
+        crate::gpu::clear_buffer(&mut *encoder, &tile_count)?;
         {
             self.note_pass();
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-geom"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomCull)?);
-            pass.set_bindings(&[inst_id, vis_id, counter_id], &[count, w, h]);
-            pass.declare_uses(&[
-                ResourceUse::buffer(&instances, Access::READ),
-                ResourceUse::buffer(&visible, Access::WRITE),
-                ResourceUse::buffer(&counter, Access::READ | Access::WRITE),
-            ]);
-            self.note_dispatch(groups, 1, 1);
-            pass.dispatch_workgroups(groups, 1, 1);
-
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinCount)?);
-            pass.set_bindings(&[inst_id, vis_id, counter_id, count_id], &[count, w, h]);
-            pass.declare_uses(&[
-                ResourceUse::buffer(&instances, Access::READ),
-                ResourceUse::buffer(&visible, Access::READ),
-                ResourceUse::buffer(&counter, Access::READ),
-                ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
-            ]);
-            self.note_dispatch(groups, 1, 1);
-            pass.dispatch_workgroups(groups, 1, 1);
-
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomScan)?);
-            pass.set_bindings(&[count_id, start_id], &[tiles]);
-            pass.declare_uses(&[
-                ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
-                ResourceUse::buffer(&tile_start, Access::WRITE),
-            ]);
-            self.note_dispatch(1, 1, 1);
-            pass.dispatch_workgroups(1, 1, 1);
-
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinFill)?);
+            let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-geom"));
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomCull)?);
             pass.set_bindings(
-                &[inst_id, vis_id, counter_id, count_id, start_id, list_id],
-                &[count, w, h, capacity_u32],
+                &[inst_id, vis_id, counter_id],
+                ngpu::api::encoder::PushWords::new([count, w, h]),
             );
             pass.declare_uses(&[
-                ResourceUse::buffer(&instances, Access::READ),
-                ResourceUse::buffer(&visible, Access::READ),
-                ResourceUse::buffer(&counter, Access::READ),
-                ResourceUse::buffer(&tile_count, Access::READ | Access::WRITE),
-                ResourceUse::buffer(&tile_start, Access::READ),
-                ResourceUse::buffer(&tile_list, Access::WRITE),
+                ResourceUse::buffer(&instances, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&visible, BufferUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&counter, BufferUse::COMPUTE_STORAGE_WRITE),
             ]);
             self.note_dispatch(groups, 1, 1);
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(groups)?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
+
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinCount)?);
+            pass.set_bindings(
+                &[inst_id, vis_id, counter_id, count_id],
+                ngpu::api::encoder::PushWords::new([count, w, h]),
+            );
+            pass.declare_uses(&[
+                ResourceUse::buffer(&instances, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&visible, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&counter, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&tile_count, BufferUse::COMPUTE_STORAGE_WRITE),
+            ]);
+            self.note_dispatch(groups, 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(groups)?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
+
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomScan)?);
+            pass.set_bindings(
+                &[count_id, start_id],
+                ngpu::api::encoder::PushWords::new([tiles]),
+            );
+            pass.declare_uses(&[
+                ResourceUse::buffer(&tile_count, BufferUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&tile_start, BufferUse::COMPUTE_STORAGE_WRITE),
+            ]);
+            self.note_dispatch(1, 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
+
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomBinFill)?);
+            pass.set_bindings(
+                &[inst_id, vis_id, counter_id, count_id, start_id, list_id],
+                ngpu::api::encoder::PushWords::new([count, w, h, capacity_u32]),
+            );
+            pass.declare_uses(&[
+                ResourceUse::buffer(&instances, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&visible, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&counter, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&tile_count, BufferUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&tile_start, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&tile_list, BufferUse::COMPUTE_STORAGE_WRITE),
+            ]);
+            self.note_dispatch(groups, 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(groups)?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
 
             let atlas = batch.atlas.as_ref().unwrap_or_else(|| working.texture());
             let atlas_id = atlas
                 .bindless_id(ResourceAccess::Read, 0)
                 .ok_or(Error::MissingBindlessId("atlas"))?;
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomRaster)?);
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomRaster)?);
             pass.set_bindings(
                 &[
                     accum
@@ -348,21 +387,31 @@ impl Frame<'_> {
                     list_id,
                     atlas_id,
                 ],
-                &[w, h, capacity_u32, atlas.width(), atlas.height()],
+                ngpu::api::encoder::PushWords::new([
+                    w,
+                    h,
+                    capacity_u32,
+                    atlas.width(),
+                    atlas.height(),
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(accum.texture(), Access::WRITE),
-                ResourceUse::texture(reveal.texture(), Access::WRITE),
-                ResourceUse::buffer(&instances, Access::READ),
-                ResourceUse::buffer(&tile_count, Access::READ),
-                ResourceUse::buffer(&tile_start, Access::READ),
-                ResourceUse::buffer(&tile_list, Access::READ),
-                ResourceUse::texture(atlas, Access::READ | Access::SAMPLED),
+                ResourceUse::texture(accum.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(reveal.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&instances, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&tile_count, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&tile_start, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::buffer(&tile_list, BufferUse::COMPUTE_STORAGE_READ),
+                ResourceUse::texture(atlas, TextureUse::COMPUTE_SAMPLED_READ),
             ]);
             self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
 
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomResolve)?);
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::GeomResolve)?);
             pass.set_bindings(
                 &[
                     working
@@ -378,15 +427,19 @@ impl Frame<'_> {
                         .bindless_id(ResourceAccess::Read, 0)
                         .ok_or(Error::MissingBindlessId("reveal"))?,
                 ],
-                &[w, h],
+                ngpu::api::encoder::PushWords::new([w, h]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
-                ResourceUse::texture(accum.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::texture(reveal.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(working.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(accum.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(reveal.texture(), TextureUse::COMPUTE_SAMPLED_READ),
             ]);
             self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         Ok(())
     }

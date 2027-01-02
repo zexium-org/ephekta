@@ -10,7 +10,8 @@
 //! under the Apache License, Version 2.0; see `NOTICE` in the
 //! repository root.
 
-use ngpu::api::{Access, ResourceAccess, ResourceUse};
+use ngpu::api::encoder::{ResourceUse, TextureUse};
+use ngpu::api::resource::ResourceAccess;
 
 use super::GrayImage;
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -47,7 +48,7 @@ impl DepthIntrinsics {
     }
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Flag flying pixels in a depth image: valid samples
     /// that disagree with the valid samples around them.
     ///
@@ -73,11 +74,11 @@ impl Ephekta {
     /// otherwise.
     pub fn cv_depth_flying_pixel_mask(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         abs_threshold: f32,
         rel_threshold: f32,
         min_valid: u32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if abs_threshold.is_nan()
             || abs_threshold < 0.0
             || rel_threshold.is_nan()
@@ -107,7 +108,11 @@ impl Ephekta {
     ///
     /// [`Error::InvalidCv`] when the mask size differs from
     /// the depth size; dispatch failure otherwise.
-    pub fn cv_depth_invalidate(&self, src: &GrayImage, mask: &GrayImage) -> Result<GrayImage> {
+    pub fn cv_depth_invalidate(
+        &self,
+        src: &GrayImage<'d>,
+        mask: &GrayImage<'d>,
+    ) -> Result<GrayImage<'d>> {
         if mask.size() != src.size() {
             return Err(Error::InvalidCv("depth mask must have the depth size"));
         }
@@ -116,13 +121,13 @@ impl Ephekta {
 
     fn cv_depth_dispatch(
         &self,
-        src: &GrayImage,
-        mask: &GrayImage,
+        src: &GrayImage<'d>,
+        mask: &GrayImage<'d>,
         mode: u32,
         abs_bits: u32,
         rel_bits: u32,
         min_valid: u32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         let size = src.size();
         let dst = self.cv_create_gray(size)?;
         let dst_id = dst
@@ -138,22 +143,28 @@ impl Ephekta {
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("cv depth mask"))?;
         let pipeline = self.pipelines.get(PipelineKind::CvDepth)?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-depth"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-depth"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-depth"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-depth"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[dst_id, src_id, mask_id],
-                &[size[0], size[1], mode, abs_bits, rel_bits, min_valid],
+                ngpu::api::encoder::PushWords::new([
+                    size[0], size[1], mode, abs_bits, rel_bits, min_valid,
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&dst.texture, Access::WRITE),
-                ResourceUse::texture(&src.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::texture(&mask.texture, Access::READ | Access::SAMPLED),
+                ResourceUse::texture(&dst.texture, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(&src.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(&mask.texture, TextureUse::COMPUTE_SAMPLED_READ),
             ]);
-            pass.dispatch_workgroups(size[0].div_ceil(16), size[1].div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(size[0].div_ceil(16))?,
+                crate::gpu::workgroups(size[1].div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 }

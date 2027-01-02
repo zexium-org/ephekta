@@ -11,10 +11,8 @@
 //! Apache License, Version 2.0; see `NOTICE` in the repository
 //! root.
 
-use ngpu::api::{
-    Access, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse, TextureDesc,
-    TextureFlags, TextureFormat, TextureKind,
-};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess, TextureFlags, TextureFormat, TextureKind};
 
 use super::GrayImage;
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -134,7 +132,7 @@ pub(super) fn invert_perspective(m: &[f32; 9]) -> Option<[f32; 9]> {
     inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Affine warp of a gray image: `matrix` is the forward
     /// 2x3 transform (row-major `[a, b, tx, c, d, ty]`, source
     /// to destination); the destination is `dst_size`. Pixel
@@ -148,13 +146,13 @@ impl Ephekta {
     /// dispatch failure otherwise.
     pub fn cv_warp_affine(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         dst_size: [u32; 2],
         matrix: [f32; 6],
         interpolation: Interpolation,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         let inverse =
             invert_affine(&matrix).ok_or(Error::InvalidCv("affine matrix is singular"))?;
         let rows = [
@@ -184,13 +182,13 @@ impl Ephekta {
     /// homographies also rejected.
     pub fn cv_warp_perspective(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         dst_size: [u32; 2],
         matrix: [f32; 9],
         interpolation: Interpolation,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         let inverse = invert_perspective(&matrix)
             .ok_or(Error::InvalidCv("perspective matrix is singular"))?;
         let rows = [
@@ -221,13 +219,13 @@ impl Ephekta {
     /// otherwise.
     pub fn cv_remap(
         &self,
-        src: &GrayImage,
-        map_x: &GrayImage,
-        map_y: &GrayImage,
+        src: &GrayImage<'d>,
+        map_x: &GrayImage<'d>,
+        map_y: &GrayImage<'d>,
         interpolation: Interpolation,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if map_x.size() != map_y.size() {
             return Err(Error::InvalidCv("remap maps must have the same size"));
         }
@@ -249,15 +247,15 @@ impl Ephekta {
     )]
     fn cv_warp_dispatch(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         dst_size: [u32; 2],
-        maps: Option<(&GrayImage, &GrayImage)>,
+        maps: Option<(&GrayImage<'d>, &GrayImage<'d>)>,
         rows: &[[f32; 4]; 3],
         mode: u32,
         interpolation: Interpolation,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if dst_size[0] == 0 || dst_size[1] == 0 {
             return Err(Error::InvalidSize(dst_size));
         }
@@ -265,20 +263,20 @@ impl Ephekta {
             return Err(Error::InvalidCv("border value must be finite"));
         }
         let dst = self.cv_create_gray(dst_size)?;
-        let params = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-warp-params"),
-            size: 48,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let params = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-warp-params"),
+            48,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         let mut raw = Vec::with_capacity(48);
         for row in rows {
             for value in row {
                 raw.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.queue.write_buffer(&params, 0, &raw)?;
+        self.queue.write_buffer_sync(&params, 0, &raw)?;
         let (u_map, v_map) = maps.unwrap_or((src, src));
         let dst_id = dst
             .texture
@@ -301,13 +299,13 @@ impl Ephekta {
             .ok_or(Error::MissingBindlessId("cv warp params"))?;
         let pipeline = self.pipelines.get(PipelineKind::CvWarp)?;
         let [src_w, src_h] = src.size();
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-warp"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-warp"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-warp"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-warp"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[dst_id, src_id, u_id, v_id, params_id],
-                &[
+                ngpu::api::encoder::PushWords::new([
                     dst_size[0],
                     dst_size[1],
                     src_w,
@@ -315,32 +313,36 @@ impl Ephekta {
                     mode,
                     interpolation.code() | (border.code() << 8),
                     border_value.to_bits(),
-                ],
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&dst.texture, Access::WRITE),
-                ResourceUse::texture(&src.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::texture(&u_map.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::texture(&v_map.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&params, Access::READ),
+                ResourceUse::texture(&dst.texture, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(&src.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(&u_map.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(&v_map.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&params, BufferUse::COMPUTE_STORAGE_READ),
             ]);
-            pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(dst_size[0].div_ceil(16))?,
+                crate::gpu::workgroups(dst_size[1].div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 
     /// Allocate an uninitialized gray image of `size`.
-    pub(crate) fn cv_create_gray(&self, size: [u32; 2]) -> Result<GrayImage> {
-        let texture = self.device.create_texture(&TextureDesc {
-            label: Some("ephekta-cv-gray"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::R32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })?;
+    pub(crate) fn cv_create_gray(&self, size: [u32; 2]) -> Result<GrayImage<'d>> {
+        let texture = crate::gpu::create_texture(
+            &self.device,
+            Some("ephekta-cv-gray"),
+            [size[0], size[1]],
+            TextureFormat::R32Float,
+            TextureKind::DirectInterpolated,
+            TextureFlags::COPY_SRC,
+            1,
+        )?;
         Ok(GrayImage { texture })
     }
 }

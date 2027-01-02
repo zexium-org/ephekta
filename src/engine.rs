@@ -1,45 +1,47 @@
+use crate::gpu::Buffer;
 use crate::graph::{Graph, Pass};
 use crate::{
     DEFAULT_POOL_BUDGET, Error, Frame, FrameDesc, FrameStats, PipelineCache, PoolStats, Result,
     SharedTexture, SubmissionIndex,
 };
-use ngpu::api::{Buffer, Device, Maintain, Queue, TexturePool};
+use ngpu::api::device::{Device, Maintain, Queue, RetainedBudget};
+use ngpu::api::pool::TexturePool;
 use std::cell::RefCell;
 use std::time::Duration;
 
 /// ephekta context. ngpu handles are lightweight shared references;
 /// clones are retained.
-pub struct Ephekta {
-    pub(crate) device: Device,
-    pub(crate) queue: Queue,
-    pub(crate) pool: TexturePool,
+pub struct Ephekta<'d> {
+    pub(crate) device: Device<'d>,
+    pub(crate) queue: Queue<'d>,
+    pub(crate) pool: TexturePool<'d>,
     pub(crate) pool_budget: u64,
-    pub(crate) pipelines: PipelineCache,
+    pub(crate) pipelines: PipelineCache<'d>,
     /// SVGF history: (shaded, visibility, size) of the previous frame.
-    pub(crate) history: RefCell<Option<(SharedTexture, SharedTexture, [u32; 2])>>,
+    pub(crate) history: RefCell<Option<(SharedTexture<'d>, SharedTexture<'d>, [u32; 2])>>,
     /// TAA history: (resolved, size) of the previous frame.
-    pub(crate) taa_history: RefCell<Option<(SharedTexture, [u32; 2])>>,
+    pub(crate) taa_history: RefCell<Option<(SharedTexture<'d>, [u32; 2])>>,
     /// Reusable per-frame scratch buffers (params, geometry, lighting).
     /// An entry is handed out again only after the submission that last
     /// used it has completed, so a host `write_buffer` into it can never
     /// race GPU reads from an in-flight frame.
-    pub(crate) scratch_pool: RefCell<Vec<ScratchBuffer>>,
+    pub(crate) scratch_pool: RefCell<Vec<ScratchBuffer<'d>>>,
     /// Histogram pyramid of [`Ephekta::extrude`], rewritten by every call.
-    pub(crate) mesh_heap: RefCell<Option<Buffer>>,
+    pub(crate) mesh_heap: RefCell<Option<Buffer<'d>>>,
 }
 
 /// One pooled scratch buffer and the last submission that read it.
-pub struct ScratchBuffer {
-    pub(crate) buffer: Buffer,
+pub struct ScratchBuffer<'d> {
+    pub(crate) buffer: Buffer<'d>,
     pub(crate) stride: u32,
-    pub(crate) last_use: Option<SubmissionIndex>,
+    pub(crate) last_use: Option<SubmissionIndex<'d>>,
 }
 
 /// Cap on retained scratch buffers; geometry tile lists alone can
 /// reach tens of MiB, so the largest entries are evicted past this.
 pub const SCRATCH_POOL_BUDGET: u64 = 128 << 20;
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Create a context. No shaders are compiled here: pipelines
     /// are created lazily on first use (see [`crate::PipelineCache`]), so
     /// construction cannot fail on a shader this caller never uses.
@@ -49,7 +51,7 @@ impl Ephekta {
     ///
     /// Currently none; kept fallible so future construction-time
     /// setup does not break callers.
-    pub fn new(device: &Device, queue: &Queue) -> Result<Self> {
+    pub fn new(device: &Device<'d>, queue: &Queue<'d>) -> Result<Self> {
         Self::with_pool_budget(device, queue, DEFAULT_POOL_BUDGET)
     }
 
@@ -80,7 +82,11 @@ impl Ephekta {
     /// # Errors
     ///
     /// As [`Self::new`].
-    pub fn with_pool_budget(device: &Device, queue: &Queue, budget_bytes: u64) -> Result<Self> {
+    pub fn with_pool_budget(
+        device: &Device<'d>,
+        queue: &Queue<'d>,
+        budget_bytes: u64,
+    ) -> Result<Self> {
         Ok(Self::with_pipeline_cache(
             device,
             queue,
@@ -97,15 +103,22 @@ impl Ephekta {
     /// preview and an export instance do not share history.
     #[must_use]
     pub fn with_pipeline_cache(
-        device: &Device,
-        queue: &Queue,
+        device: &Device<'d>,
+        queue: &Queue<'d>,
         budget_bytes: u64,
-        pipelines: PipelineCache,
+        pipelines: PipelineCache<'d>,
     ) -> Self {
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            pool: TexturePool::new(device, queue, budget_bytes),
+            pool: TexturePool::new(
+                device,
+                queue,
+                RetainedBudget {
+                    max_bytes: Some(budget_bytes),
+                    max_count: None,
+                },
+            ),
             pool_budget: budget_bytes,
             pipelines,
             history: RefCell::new(None),
@@ -119,7 +132,7 @@ impl Ephekta {
     /// instance on the same device via
     /// [`Self::with_pipeline_cache`]. Cheap to clone.
     #[must_use]
-    pub fn pipeline_cache(&self) -> PipelineCache {
+    pub fn pipeline_cache(&self) -> PipelineCache<'d> {
         self.pipelines.clone()
     }
 
@@ -143,7 +156,7 @@ impl Ephekta {
     /// # Errors
     ///
     /// Frame size contains zero.
-    pub fn begin(&self, desc: FrameDesc) -> Result<Frame<'_>> {
+    pub fn begin(&self, desc: FrameDesc) -> Result<Frame<'d, '_>> {
         if desc.size[0] == 0 || desc.size[1] == 0 {
             return Err(Error::InvalidSize(desc.size));
         }
@@ -186,7 +199,7 @@ impl Ephekta {
     /// Whether the submission behind `fence` has completed on the GPU.
     /// Never blocks.
     #[must_use]
-    pub fn is_complete(&self, fence: SubmissionIndex) -> bool {
+    pub fn is_complete(&self, fence: SubmissionIndex<'d>) -> bool {
         self.queue.is_complete(fence)
     }
 
@@ -196,7 +209,7 @@ impl Ephekta {
     /// # Errors
     ///
     /// Timeout, a fence from another queue, or device loss while waiting.
-    pub fn wait_fence(&self, fence: SubmissionIndex, timeout: Duration) -> Result<()> {
+    pub fn wait_fence(&self, fence: SubmissionIndex<'d>, timeout: Duration) -> Result<()> {
         Ok(self.queue.wait_timeout(fence, timeout)?)
     }
 

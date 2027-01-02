@@ -1,19 +1,21 @@
+use crate::gpu::{Buffer, Texture};
 use crate::{
     Error, Finished, Frame, FrameOp, Output, OutputFrame, PipelineKind, Result, SharedTexture,
     TaaOptions, planes::PlaneScene,
 };
-use ngpu::api::{Access, Buffer, ResourceAccess, ResourceUse, Texture};
+use ngpu::api::encoder::{ResourceUse, TextureUse};
+use ngpu::api::resource::ResourceAccess;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-impl Frame<'_> {
+impl<'d> Frame<'d, '_> {
     pub(crate) fn encode_taa(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        mut working: SharedTexture,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        mut working: SharedTexture<'d>,
         options: TaaOptions,
-    ) -> Result<SharedTexture> {
+    ) -> Result<SharedTexture<'d>> {
         let size = [working.texture().width(), working.texture().height()];
         let history = match self.fx.taa_history.borrow_mut().take() {
             Some((texture, history_size)) if history_size == size => Some(texture),
@@ -52,8 +54,8 @@ impl Frame<'_> {
     /// uniquely owned and no copy is encoded at all.
     pub(crate) fn ensure_unique_working(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &mut SharedTexture,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: &mut SharedTexture<'d>,
     ) -> Result<()> {
         if Arc::strong_count(working) > 1 {
             let size = [working.texture().width(), working.texture().height()];
@@ -82,11 +84,11 @@ impl Frame<'_> {
     pub(crate) fn encode_ops(
         &mut self,
     ) -> Result<(
-        ngpu::api::CommandEncoder,
-        SharedTexture,
-        ngpu::api::BindlessId,
+        crate::gpu::CommandEncoder<'d>,
+        SharedTexture<'d>,
+        crate::gpu::BindlessId<'d>,
         [u32; 2],
-        (Vec<Buffer>, Vec<Box<PlaneScene>>),
+        (Vec<Buffer<'d>>, Vec<Box<PlaneScene<'d>>>),
     )> {
         let [w, h] = self.desc.size;
         let mut working = self.acquire("ephekta-working", self.desc.size)?;
@@ -95,15 +97,22 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("working"))?;
 
-        let mut encoder = self.fx.device.create_command_encoder(Some("ephekta-frame"));
+        let mut encoder = crate::gpu::encoder(&self.fx.device, Some("ephekta-frame"));
         {
             self.note_pass();
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-clear"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Clear)?);
-            pass.set_bindings(&[working_id], &[w, h]);
-            pass.declare_uses(&[ResourceUse::texture(working.texture(), Access::WRITE)]);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-clear"));
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Clear)?);
+            pass.set_bindings(&[working_id], ngpu::api::encoder::PushWords::new([w, h]));
+            pass.declare_uses(&[ResourceUse::texture(
+                working.texture(),
+                TextureUse::COMPUTE_STORAGE_WRITE,
+            )]);
             self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
 
         self.stats.borrow_mut().recorded_ops = self.ops.len();
@@ -176,7 +185,7 @@ impl Frame<'_> {
         ))
     }
 
-    pub(crate) fn finish_impl(mut self, target: Option<&Texture>) -> Result<Finished> {
+    pub(crate) fn finish_impl(mut self, target: Option<&Texture<'d>>) -> Result<Finished<'d>> {
         let started = Instant::now();
         let pipelines_before = self.fx.pipelines.created_count();
         let (mut encoder, working, working_read_id, final_size, _retained) = self.encode_ops()?;
@@ -241,7 +250,7 @@ impl Frame<'_> {
     /// On timeout the submission is not cancelled, but the output frame
     /// is not returned; prefer [`crate::Frame::finish`] + [`crate::OutputFrame::wait_timeout`]
     /// when a retryable wait is needed.
-    pub fn finish_and_wait(self, timeout: Duration) -> Result<OutputFrame> {
+    pub fn finish_and_wait(self, timeout: Duration) -> Result<OutputFrame<'d>> {
         let queue = self.fx.queue.clone();
         let out = self.finish()?;
         queue.wait_timeout(out.fence, timeout)?;

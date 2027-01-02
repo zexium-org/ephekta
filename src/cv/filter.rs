@@ -10,7 +10,8 @@
 //! Apache License, Version 2.0; see `NOTICE` in the repository
 //! root.
 
-use ngpu::api::{Access, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use super::{BorderMode, GrayImage};
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -81,7 +82,7 @@ pub(super) fn gaussian_kernel(radius: u32, sigma: f32) -> Vec<f32> {
     kernel
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Separable convolution: horizontal `kernel_x` taps then
     /// vertical `kernel_y` taps, anchor `len / 2` per axis
     /// (even lengths included), same size out. Out-of-image
@@ -95,12 +96,12 @@ impl Ephekta {
     /// `border_value`; dispatch failure otherwise.
     pub fn cv_separable_filter(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         kernel_x: &[f32],
         kernel_y: &[f32],
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         for kernel in [kernel_x, kernel_y] {
             if kernel.is_empty() || kernel.len() > MAX_KERNEL {
                 return Err(Error::InvalidCv(
@@ -141,11 +142,11 @@ impl Ephekta {
     /// non-finite `border_value`; dispatch failure otherwise.
     pub fn cv_box_blur(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if radius > 63 {
             return Err(Error::InvalidCv("box blur radius must be in 0..=63"));
         }
@@ -166,12 +167,12 @@ impl Ephekta {
     /// otherwise.
     pub fn cv_gaussian_blur(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         sigma: f32,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if radius > 63 {
             return Err(Error::InvalidCv("gaussian radius must be in 0..=63"));
         }
@@ -195,13 +196,13 @@ impl Ephekta {
     /// `border_value`; dispatch failure otherwise.
     pub fn cv_bilateral_filter(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         sigma_color: f32,
         sigma_space: f32,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if !(1..=MAX_RADIUS).contains(&radius) {
             return Err(Error::InvalidCv("bilateral radius must be in 1..=16"));
         }
@@ -233,11 +234,11 @@ impl Ephekta {
     /// otherwise.
     pub fn cv_median_blur(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         kernel_size: u32,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if kernel_size != 3 && kernel_size != 5 {
             return Err(Error::InvalidCv("median kernel size must be 3 or 5"));
         }
@@ -261,12 +262,12 @@ impl Ephekta {
     /// non-finite `border_value`; dispatch failure otherwise.
     pub fn cv_dilate(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         shape: MorphShape,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         self.cv_morphology(src, radius, shape, false, border, border_value)
     }
 
@@ -278,12 +279,12 @@ impl Ephekta {
     /// As [`Self::cv_dilate`].
     pub fn cv_erode(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         shape: MorphShape,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         self.cv_morphology(src, radius, shape, true, border, border_value)
     }
 
@@ -295,12 +296,12 @@ impl Ephekta {
     /// As [`Self::cv_dilate`].
     pub fn cv_morph_open(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         shape: MorphShape,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         let eroded = self.cv_erode(src, radius, shape, border, border_value)?;
         self.cv_dilate(&eroded, radius, shape, border, border_value)
     }
@@ -313,25 +314,25 @@ impl Ephekta {
     /// As [`Self::cv_dilate`].
     pub fn cv_morph_close(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         shape: MorphShape,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         let dilated = self.cv_dilate(src, radius, shape, border, border_value)?;
         self.cv_erode(&dilated, radius, shape, border, border_value)
     }
 
     fn cv_morphology(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         radius: u32,
         shape: MorphShape,
         erode: bool,
         border: BorderMode,
         border_value: f32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if radius > MAX_RADIUS {
             return Err(Error::InvalidCv("morphology radius must be in 0..=16"));
         }
@@ -345,27 +346,27 @@ impl Ephekta {
     )]
     fn cv_filter_dispatch(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         mode: u32,
         packed: u32,
         params: [f32; 2],
         border_value: f32,
         taps: Option<&[f32]>,
         extent: u32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if !border_value.is_finite() {
             return Err(Error::InvalidCv("border value must be finite"));
         }
         let size = src.size();
         let dst = self.cv_create_gray(size)?;
         let tap_count = taps.map_or(1, <[f32]>::len);
-        let taps_buf = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-filter-taps"),
-            size: u64::try_from(tap_count).unwrap_or(1) * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let taps_buf = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-filter-taps"),
+            u64::try_from(tap_count).unwrap_or(1) * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         if let Some(taps) = taps {
             let mut raw = Vec::with_capacity(taps.len() * 16);
             for tap in taps {
@@ -373,7 +374,7 @@ impl Ephekta {
                     raw.extend_from_slice(&value.to_le_bytes());
                 }
             }
-            self.queue.write_buffer(&taps_buf, 0, &raw)?;
+            self.queue.write_buffer_sync(&taps_buf, 0, &raw)?;
         }
         let dst_id = dst
             .texture
@@ -387,15 +388,13 @@ impl Ephekta {
             .bindless_id(ResourceAccess::Read)
             .ok_or(Error::MissingBindlessId("cv filter taps"))?;
         let pipeline = self.pipelines.get(PipelineKind::CvFilter)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-filter"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-filter"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-filter"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-filter"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[dst_id, src_id, taps_id],
-                &[
+                ngpu::api::encoder::PushWords::new([
                     size[0],
                     size[1],
                     mode,
@@ -404,16 +403,20 @@ impl Ephekta {
                     params[1].to_bits(),
                     border_value.to_bits(),
                     extent,
-                ],
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&dst.texture, Access::WRITE),
-                ResourceUse::texture(&src.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&taps_buf, Access::READ),
+                ResourceUse::texture(&dst.texture, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(&src.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&taps_buf, BufferUse::COMPUTE_STORAGE_READ),
             ]);
-            pass.dispatch_workgroups(size[0].div_ceil(16), size[1].div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(size[0].div_ceil(16))?,
+                crate::gpu::workgroups(size[1].div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 }

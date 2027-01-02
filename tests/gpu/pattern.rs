@@ -67,195 +67,202 @@ fn bilinear_sample(pixels: &[[f32; 4]], size: [u32; 2], pos: [f32; 2], crop: Cro
 
 #[test]
 fn odd_size_gradient_checker_matches_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    // Odd frame and source size: dispatch bounds, row pitch, and
-    // readback all see non-multiple-of-anything extents.
-    let size = [63, 47];
-    let src = pattern_pixels(size);
-    let texture = pattern_texture(&device, &queue, size, &src);
-    let mut frame = fx.begin(linear_desc(size)).expect("begin");
-    frame
-        .layer(
-            LayerSource::Rgba(&texture),
-            ColorMeta::linear709(),
-            Transform::identity(),
-            Blend::Normal,
-            1.0,
-        )
-        .expect("layer");
-    let out = frame.finish().expect("finish");
-    assert_eq!(out.size(), size);
-    let pixels = out.read_pixels(&fx).expect("readback");
-    // Identity placement samples texel centers exactly; the only
-    // transform is Normal blending over transparent black.
-    let expected: Vec<[f32; 4]> = src
-        .iter()
-        .map(|px| reference::blend([0.0; 4], *px, Blend::Normal, 1.0))
-        .collect();
-    assert_pixels_close(&pixels, &expected, 2e-3, "odd size 63x47");
-}
-
-#[test]
-#[expect(clippy::cast_precision_loss)]
-fn rotated_layer_matches_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    // 8x4 source rotated 90 degrees into a 4x8 frame. The chosen
-    // translate/anchor land every destination pixel center exactly
-    // on a source texel center: dst (x, y) samples src (y, 3 - x).
-    let src_size = [8, 4];
-    let mut src = pattern_pixels(src_size);
-    for px in &mut src {
-        px[3] = 1.0;
-    }
-    let texture = pattern_texture(&device, &queue, src_size, &src);
-    let transform = Transform::identity()
-        .with_translate([4.0, 0.0])
-        .with_rotation(std::f32::consts::FRAC_PI_2);
-    let mut frame = fx.begin(linear_desc([4, 8])).expect("begin");
-    frame
-        .layer(
-            LayerSource::Rgba(&texture),
-            ColorMeta::linear709(),
-            transform,
-            Blend::Normal,
-            1.0,
-        )
-        .expect("layer");
-    let out = frame.finish().expect("finish");
-    let pixels = out.read_pixels(&fx).expect("readback");
-    let mut expected = Vec::with_capacity(32);
-    for y in 0..8u32 {
-        for x in 0..4u32 {
-            // Cross-check the exact mapping through the reference
-            // placement function, not just the hand-derived indices.
-            let pos =
-                reference::layer_source_pos([x as f32 + 0.5, y as f32 + 0.5], transform, src_size)
-                    .expect("rotated layer covers the whole frame");
-            assert!(
-                (pos[0] - (y as f32 + 0.5)).abs() < 1e-5
-                    && (pos[1] - (3.0 - x as f32 + 0.5)).abs() < 1e-5,
-                "dst ({x}, {y}) -> {pos:?}"
-            );
-            expected.push(src[((3 - x) * 8 + y) as usize]);
-        }
-    }
-    assert_pixels_close(&pixels, &expected, 2e-3, "rotated 90 degrees");
-}
-
-#[test]
-fn all_blend_modes_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    // Odd size and non-uniform dst/src patterns with varying alpha,
-    // so every blend formula is checked per pixel, not at one point.
-    let size = [17, 13];
-    let dst_src = pattern_pixels(size);
-    let mut src_src = pattern_pixels(size);
-    // Decorrelate src from dst: reverse the pattern and rescale.
-    src_src.reverse();
-    for px in &mut src_src {
-        px[0] = 0.9 - px[0];
-        px[1] *= 0.5;
-    }
-    let dst_tex = pattern_texture(&device, &queue, size, &dst_src);
-    let src_tex = pattern_texture(&device, &queue, size, &src_src);
-    for mode in [
-        Blend::Normal,
-        Blend::Add,
-        Blend::Screen,
-        Blend::Multiply,
-        Blend::Overlay,
-        Blend::Lighten,
-        Blend::Darken,
-        Blend::AlphaMask,
-        Blend::LumaMask,
-    ] {
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        // Odd frame and source size: dispatch bounds, row pitch, and
+        // readback all see non-multiple-of-anything extents.
+        let size = [63, 47];
+        let src = pattern_pixels(size);
+        let texture = pattern_texture(&device, &queue, size, &src);
         let mut frame = fx.begin(linear_desc(size)).expect("begin");
         frame
             .layer(
-                LayerSource::Rgba(&dst_tex),
+                LayerSource::Rgba(&texture),
                 ColorMeta::linear709(),
                 Transform::identity(),
                 Blend::Normal,
                 1.0,
             )
-            .expect("dst layer");
+            .expect("layer");
+        let out = frame.finish().expect("finish");
+        assert_eq!(out.size(), size);
+        let pixels = out.read_pixels(&fx).expect("readback");
+        // Identity placement samples texel centers exactly; the only
+        // transform is Normal blending over transparent black.
+        let expected: Vec<[f32; 4]> = src
+            .iter()
+            .map(|px| reference::blend([0.0; 4], *px, Blend::Normal, 1.0))
+            .collect();
+        assert_pixels_close(&pixels, &expected, 2e-3, "odd size 63x47");
+    });
+}
+
+#[test]
+#[expect(clippy::cast_precision_loss)]
+fn rotated_layer_matches_reference() {
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        // 8x4 source rotated 90 degrees into a 4x8 frame. The chosen
+        // translate/anchor land every destination pixel center exactly
+        // on a source texel center: dst (x, y) samples src (y, 3 - x).
+        let src_size = [8, 4];
+        let mut src = pattern_pixels(src_size);
+        for px in &mut src {
+            px[3] = 1.0;
+        }
+        let texture = pattern_texture(&device, &queue, src_size, &src);
+        let transform = Transform::identity()
+            .with_translate([4.0, 0.0])
+            .with_rotation(std::f32::consts::FRAC_PI_2);
+        let mut frame = fx.begin(linear_desc([4, 8])).expect("begin");
         frame
             .layer(
-                LayerSource::Rgba(&src_tex),
+                LayerSource::Rgba(&texture),
                 ColorMeta::linear709(),
-                Transform::identity(),
-                mode,
-                0.75,
+                transform,
+                Blend::Normal,
+                1.0,
             )
-            .expect("src layer");
+            .expect("layer");
         let out = frame.finish().expect("finish");
         let pixels = out.read_pixels(&fx).expect("readback");
-        let expected: Vec<[f32; 4]> = dst_src
-            .iter()
-            .zip(&src_src)
-            .map(|(dst, src)| {
-                // The first layer lands on transparent black first.
-                let base = reference::blend([0.0; 4], *dst, Blend::Normal, 1.0);
-                reference::blend(base, *src, mode, 0.75)
-            })
-            .collect();
-        assert_pixels_close(&pixels, &expected, 5e-3, &format!("blend {mode:?}"));
-    }
+        let mut expected = Vec::with_capacity(32);
+        for y in 0..8u32 {
+            for x in 0..4u32 {
+                // Cross-check the exact mapping through the reference
+                // placement function, not just the hand-derived indices.
+                let pos = reference::layer_source_pos(
+                    [x as f32 + 0.5, y as f32 + 0.5],
+                    transform,
+                    src_size,
+                )
+                .expect("rotated layer covers the whole frame");
+                assert!(
+                    (pos[0] - (y as f32 + 0.5)).abs() < 1e-5
+                        && (pos[1] - (3.0 - x as f32 + 0.5)).abs() < 1e-5,
+                    "dst ({x}, {y}) -> {pos:?}"
+                );
+                expected.push(src[((3 - x) * 8 + y) as usize]);
+            }
+        }
+        assert_pixels_close(&pixels, &expected, 2e-3, "rotated 90 degrees");
+    });
+}
+
+#[test]
+fn all_blend_modes_match_reference() {
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        // Odd size and non-uniform dst/src patterns with varying alpha,
+        // so every blend formula is checked per pixel, not at one point.
+        let size = [17, 13];
+        let dst_src = pattern_pixels(size);
+        let mut src_src = pattern_pixels(size);
+        // Decorrelate src from dst: reverse the pattern and rescale.
+        src_src.reverse();
+        for px in &mut src_src {
+            px[0] = 0.9 - px[0];
+            px[1] *= 0.5;
+        }
+        let dst_tex = pattern_texture(&device, &queue, size, &dst_src);
+        let src_tex = pattern_texture(&device, &queue, size, &src_src);
+        for mode in [
+            Blend::Normal,
+            Blend::Add,
+            Blend::Screen,
+            Blend::Multiply,
+            Blend::Overlay,
+            Blend::Lighten,
+            Blend::Darken,
+            Blend::AlphaMask,
+            Blend::LumaMask,
+        ] {
+            let mut frame = fx.begin(linear_desc(size)).expect("begin");
+            frame
+                .layer(
+                    LayerSource::Rgba(&dst_tex),
+                    ColorMeta::linear709(),
+                    Transform::identity(),
+                    Blend::Normal,
+                    1.0,
+                )
+                .expect("dst layer");
+            frame
+                .layer(
+                    LayerSource::Rgba(&src_tex),
+                    ColorMeta::linear709(),
+                    Transform::identity(),
+                    mode,
+                    0.75,
+                )
+                .expect("src layer");
+            let out = frame.finish().expect("finish");
+            let pixels = out.read_pixels(&fx).expect("readback");
+            let expected: Vec<[f32; 4]> = dst_src
+                .iter()
+                .zip(&src_src)
+                .map(|(dst, src)| {
+                    // The first layer lands on transparent black first.
+                    let base = reference::blend([0.0; 4], *dst, Blend::Normal, 1.0);
+                    reference::blend(base, *src, mode, 0.75)
+                })
+                .collect();
+            assert_pixels_close(&pixels, &expected, 5e-3, &format!("blend {mode:?}"));
+        }
+    });
 }
 
 #[test]
 fn crop_anchor_negative_scale_matches_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    // Crop the center 4x3 of an 8x6 pattern, flip horizontally with
-    // a negative x scale, upscale 2x, and anchor the crop center on
-    // the frame center. Sample positions fall between texels, so
-    // this also checks bilinear filtering and crop-edge clamping.
-    let src_size = [8, 6];
-    let mut src = pattern_pixels(src_size);
-    for px in &mut src {
-        px[3] = 1.0;
-    }
-    let texture = pattern_texture(&device, &queue, src_size, &src);
-    let crop = CropRect::new([2.0, 1.0], [4.0, 3.0]);
-    let transform = Transform::identity()
-        .with_translate([8.0, 6.0])
-        .with_scale([-2.0, 2.0])
-        .with_anchor([2.0, 1.5])
-        .with_crop(crop);
-    let frame_size = [16, 12];
-    let mut frame = fx.begin(linear_desc(frame_size)).expect("begin");
-    frame
-        .layer(
-            LayerSource::Rgba(&texture),
-            ColorMeta::linear709(),
-            transform,
-            Blend::Normal,
-            1.0,
-        )
-        .expect("layer");
-    let out = frame.finish().expect("finish");
-    let pixels = out.read_pixels(&fx).expect("readback");
-    let mut expected = Vec::with_capacity((frame_size[0] * frame_size[1]) as usize);
-    let mut covered = 0usize;
-    for y in 0..frame_size[1] {
-        for x in 0..frame_size[0] {
-            #[expect(clippy::cast_precision_loss)]
-            let center = [x as f32 + 0.5, y as f32 + 0.5];
-            match reference::layer_source_pos(center, transform, src_size) {
-                Some(pos) => {
-                    covered += 1;
-                    expected.push(bilinear_sample(&src, src_size, pos, crop));
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        // Crop the center 4x3 of an 8x6 pattern, flip horizontally with
+        // a negative x scale, upscale 2x, and anchor the crop center on
+        // the frame center. Sample positions fall between texels, so
+        // this also checks bilinear filtering and crop-edge clamping.
+        let src_size = [8, 6];
+        let mut src = pattern_pixels(src_size);
+        for px in &mut src {
+            px[3] = 1.0;
+        }
+        let texture = pattern_texture(&device, &queue, src_size, &src);
+        let crop = CropRect::new([2.0, 1.0], [4.0, 3.0]);
+        let transform = Transform::identity()
+            .with_translate([8.0, 6.0])
+            .with_scale([-2.0, 2.0])
+            .with_anchor([2.0, 1.5])
+            .with_crop(crop);
+        let frame_size = [16, 12];
+        let mut frame = fx.begin(linear_desc(frame_size)).expect("begin");
+        frame
+            .layer(
+                LayerSource::Rgba(&texture),
+                ColorMeta::linear709(),
+                transform,
+                Blend::Normal,
+                1.0,
+            )
+            .expect("layer");
+        let out = frame.finish().expect("finish");
+        let pixels = out.read_pixels(&fx).expect("readback");
+        let mut expected = Vec::with_capacity((frame_size[0] * frame_size[1]) as usize);
+        let mut covered = 0usize;
+        for y in 0..frame_size[1] {
+            for x in 0..frame_size[0] {
+                #[expect(clippy::cast_precision_loss)]
+                let center = [x as f32 + 0.5, y as f32 + 0.5];
+                match reference::layer_source_pos(center, transform, src_size) {
+                    Some(pos) => {
+                        covered += 1;
+                        expected.push(bilinear_sample(&src, src_size, pos, crop));
+                    }
+                    None => expected.push([0.0; 4]),
                 }
-                None => expected.push([0.0; 4]),
             }
         }
-    }
-    // 4x3 crop at 2x scale covers exactly 8x6 frame pixels; the
-    // rest must stay transparent.
-    assert_eq!(covered, 48);
-    assert_pixels_close(&pixels, &expected, 2e-3, "crop+anchor+negative scale");
+        // 4x3 crop at 2x scale covers exactly 8x6 frame pixels; the
+        // rest must stay transparent.
+        assert_eq!(covered, 48);
+        assert_pixels_close(&pixels, &expected, 2e-3, "crop+anchor+negative scale");
+    });
 }

@@ -28,9 +28,12 @@
 
 use std::time::{Duration, Instant};
 
-use ephekta::ngpu::api::{
-    Instance, RequestAdapterOptions, RuntimeDescriptor, TextureDataLayout, TextureDesc,
-    TextureFlags, TextureFormat, TextureKind,
+use ephekta::ngpu::api::device::{
+    AdapterRequestDesc, Device, Instance, Queue, RuntimeDesc, SlotPolicy,
+};
+use ephekta::ngpu::api::resource::{
+    DirectInterpolatedKind, Extent2D, MipLevels, StorageFormat, TextureDataLayout, TextureDesc,
+    TextureFlags, TextureFormat,
 };
 use ephekta::{
     Blend, ColorMeta, Effect, Ephekta, FrameDesc, LayerSource, Light, LightingOptions, LitQuad,
@@ -73,7 +76,6 @@ fn arg(index: usize, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-#[expect(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let size = [arg(1, 3840), arg(2, 2160)];
     let frames = arg(3, 120).max(1);
@@ -89,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let instance = Instance::new()?;
-    let adapter = instance.request_adapter(&RequestAdapterOptions::default())?;
+    let adapter = instance.request_adapter(&AdapterRequestDesc::default())?;
     let info = adapter.get_info();
     println!(
         "adapter: {} ({:?}, {:?})",
@@ -99,23 +101,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("paravirtual device: shader texture accesses are unreliable; not measuring");
         return Ok(());
     }
-    let (device, queue) = adapter
-        .request_runtime(&RuntimeDescriptor::default())
-        .map(ephekta::ngpu::api::Device::new)??;
-    let fx = Ephekta::new(&device, &queue)?;
+    let runtime = adapter.request_runtime(&RuntimeDesc::default())?;
+    Device::with(runtime, |device, queue| {
+        run(&device, &queue, size, frames, layers, scenario)
+    })?
+}
+
+#[expect(clippy::too_many_lines)]
+fn run<'d>(
+    device: &Device<'d>,
+    queue: &Queue<'d>,
+    size: [u32; 2],
+    frames: u32,
+    layers: u32,
+    scenario: Scenario,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fx = Ephekta::new(device, queue)?;
 
     // One uploaded source texture, composited `layers` times.
-    let texture = device.create_texture(&TextureDesc {
-        label: Some("perf-source"),
-        width: size[0],
-        height: size[1],
-        format: TextureFormat::Rgba8Unorm,
-        kind: TextureKind::DirectInterpolated,
-        flags: TextureFlags::COPY_SRC,
-        mip_levels: 1,
-    })?;
+    let texture = device
+        .create_texture(
+            SlotPolicy::Wait,
+            &TextureDesc {
+                label: Some("perf-source"),
+                extent: Extent2D::new(
+                    std::num::NonZeroU32::new(size[0]).ok_or("zero width")?,
+                    std::num::NonZeroU32::new(size[1]).ok_or("zero height")?,
+                ),
+                kind: DirectInterpolatedKind {
+                    format: StorageFormat::from_texture_format(TextureFormat::Rgba8Unorm)
+                        .ok_or("storage format")?,
+                },
+                flags: TextureFlags::COPY_SRC,
+                mip_levels: MipLevels::ONE,
+            },
+        )?
+        .erase_kind();
     let pixels = vec![128_u8; (size[0] * size[1] * 4) as usize];
-    queue.write_texture(
+    queue.write_texture_sync(
         &texture,
         &pixels,
         &TextureDataLayout {
@@ -147,40 +170,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         intensity: 1.0,
         radius: 0.0,
     }];
-    let run_frame = |fx: &Ephekta| -> Result<ephekta::OutputFrame, Box<dyn std::error::Error>> {
-        let mut frame = fx.begin(desc)?;
-        if scenario == Scenario::Lighting {
-            frame.lighting(&quads, &lights, LightingOptions::default())?;
-        } else {
-            for _ in 0..layers {
-                frame.layer(
-                    LayerSource::Rgba(&texture),
-                    ColorMeta::srgb_full(),
-                    Transform::identity(),
-                    Blend::Normal,
-                    0.5,
-                )?;
+    let run_frame =
+        |fx: &Ephekta<'d>| -> Result<ephekta::OutputFrame<'d>, Box<dyn std::error::Error>> {
+            let mut frame = fx.begin(desc)?;
+            if scenario == Scenario::Lighting {
+                frame.lighting(&quads, &lights, LightingOptions::default())?;
+            } else {
+                for _ in 0..layers {
+                    frame.layer(
+                        LayerSource::Rgba(&texture),
+                        ColorMeta::srgb_full(),
+                        Transform::identity(),
+                        Blend::Normal,
+                        0.5,
+                    )?;
+                }
+                if scenario != Scenario::Layers {
+                    frame.effect(Effect::Bloom {
+                        threshold: 0.8,
+                        knee: 0.5,
+                        strength: 0.5,
+                        levels: 5,
+                    })?;
+                    frame.effect(Effect::Grade {
+                        lift: [0.0; 3],
+                        gamma: [1.0; 3],
+                        gain: [1.0; 3],
+                        saturation: 1.1,
+                    })?;
+                }
+                if scenario == Scenario::Composite {
+                    frame.taa(TaaOptions::default())?;
+                }
             }
-            if scenario != Scenario::Layers {
-                frame.effect(Effect::Bloom {
-                    threshold: 0.8,
-                    knee: 0.5,
-                    strength: 0.5,
-                    levels: 5,
-                })?;
-                frame.effect(Effect::Grade {
-                    lift: [0.0; 3],
-                    gamma: [1.0; 3],
-                    gain: [1.0; 3],
-                    saturation: 1.1,
-                })?;
-            }
-            if scenario == Scenario::Composite {
-                frame.taa(TaaOptions::default())?;
-            }
-        }
-        Ok(frame.finish()?)
-    };
+            Ok(frame.finish()?)
+        };
 
     // Warmup: pipeline creation, pool growth, scratch allocation.
     for _ in 0..5 {

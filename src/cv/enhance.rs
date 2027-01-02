@@ -14,7 +14,9 @@
 
 use std::time::Duration;
 
-use ngpu::api::{Access, Buffer, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse};
+use crate::gpu::Buffer;
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use super::GrayImage;
 use super::reference::enhance::clahe_geometry;
@@ -24,7 +26,7 @@ use crate::{Ephekta, Error, PipelineKind, Result};
 /// 1 KiB per tile each).
 const MAX_TILES: u32 = 4096;
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Histogram of a gray image into `num_bins` bins
     /// (1..=256): quantized level `l` lands in bin
     /// `(l * num_bins) / 256`, kornia's
@@ -38,7 +40,7 @@ impl Ephekta {
     /// [`Error::InvalidCv`] for `num_bins` outside 1..=256;
     /// missing bindless id, buffer creation, pipeline,
     /// submit, or readback failure otherwise.
-    pub fn cv_histogram(&self, src: &GrayImage, num_bins: u32) -> Result<Vec<u32>> {
+    pub fn cv_histogram(&self, src: &GrayImage<'d>, num_bins: u32) -> Result<Vec<u32>> {
         if !(1..=256).contains(&num_bins) {
             return Err(Error::InvalidCv("histogram bins must be in 1..=256"));
         }
@@ -52,10 +54,8 @@ impl Ephekta {
             [0, 0, 0, 0],
             [size[0].saturating_mul(size[1]), num_bins, 0, 0],
         ])?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-histogram"));
-        encoder.clear_buffer(&hist, 0, None);
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-histogram"));
+        crate::gpu::clear_buffer(&mut encoder, &hist)?;
         self.cv_hist_pass(&mut encoder, &dst, src, &hist, &lut, &params, 0, size)?;
         let index = self.queue.submit([encoder.finish()?])?;
         self.queue.wait_timeout(index, Duration::from_secs(30))?;
@@ -75,7 +75,7 @@ impl Ephekta {
     ///
     /// Missing bindless id, buffer/texture creation,
     /// pipeline, or submit failure.
-    pub fn cv_equalize_hist(&self, src: &GrayImage) -> Result<GrayImage> {
+    pub fn cv_equalize_hist(&self, src: &GrayImage<'d>) -> Result<GrayImage<'d>> {
         let size = src.size();
         let dst = self.cv_create_gray(size)?;
         let hist = self.cv_create_u32_buffer("ephekta-cv-hist", 256)?;
@@ -86,14 +86,12 @@ impl Ephekta {
             [0, 0, 0, 0],
             [size[0].saturating_mul(size[1]), 256, 0, 0],
         ])?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-equalize"));
-        encoder.clear_buffer(&hist, 0, None);
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-equalize"));
+        crate::gpu::clear_buffer(&mut encoder, &hist)?;
         self.cv_hist_pass(&mut encoder, &dst, src, &hist, &lut, &params, 0, size)?;
         self.cv_hist_pass(&mut encoder, &dst, src, &hist, &lut, &params, 1, [1, 1])?;
         self.cv_hist_pass(&mut encoder, &dst, src, &hist, &lut, &params, 2, size)?;
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 
@@ -114,7 +112,12 @@ impl Ephekta {
         clippy::cast_precision_loss,
         reason = "sizes and tile geometry are exact in f32 at the validated caps"
     )]
-    pub fn cv_clahe(&self, src: &GrayImage, clip_limit: f64, grid: [u32; 2]) -> Result<GrayImage> {
+    pub fn cv_clahe(
+        &self,
+        src: &GrayImage<'d>,
+        clip_limit: f64,
+        grid: [u32; 2],
+    ) -> Result<GrayImage<'d>> {
         if !clip_limit.is_finite() {
             return Err(Error::InvalidCv("CLAHE clip limit must be finite"));
         }
@@ -165,8 +168,8 @@ impl Ephekta {
             [g.clip_limit as f32, g.lut_scale, 0.0, 0.0],
             [0.0, 256.0, 0.0, 0.0],
         ])?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-clahe"));
-        encoder.clear_buffer(&hist, 0, None);
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-clahe"));
+        crate::gpu::clear_buffer(&mut encoder, &hist)?;
         self.cv_hist_pass(
             &mut encoder,
             &dst,
@@ -188,21 +191,21 @@ impl Ephekta {
             [g.tiles_x, g.tiles_y],
         )?;
         self.cv_hist_pass(&mut encoder, &dst, src, &hist, &lut, &params, 5, size)?;
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 
-    pub(crate) fn cv_create_u32_buffer(&self, label: &str, count: u32) -> Result<Buffer> {
-        Ok(self.device.create_buffer(&BufferDesc {
-            label: Some(label),
-            size: u64::from(count.max(1)) * 4,
-            kind: BufferKind::Scattered,
-            element_stride: Some(4),
-            flags: BufferFlags::COPY_SRC,
-        })?)
+    pub(crate) fn cv_create_u32_buffer(&self, label: &str, count: u32) -> Result<Buffer<'d>> {
+        crate::gpu::create_buffer(
+            &self.device,
+            Some(label),
+            u64::from(count.max(1)) * 4,
+            4,
+            BufferUsage::COPY_SRC,
+        )
     }
 
-    fn cv_hist_params(&self, rows: [[u32; 4]; 4]) -> Result<Buffer> {
+    fn cv_hist_params(&self, rows: [[u32; 4]; 4]) -> Result<Buffer<'d>> {
         #[expect(
             clippy::cast_precision_loss,
             reason = "sizes and counts are exact in f32 at the validated caps"
@@ -211,21 +214,21 @@ impl Ephekta {
         self.cv_hist_params_f(rows)
     }
 
-    fn cv_hist_params_f(&self, rows: [[f32; 4]; 4]) -> Result<Buffer> {
-        let params = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-hist-params"),
-            size: 64,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+    fn cv_hist_params_f(&self, rows: [[f32; 4]; 4]) -> Result<Buffer<'d>> {
+        let params = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-hist-params"),
+            64,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         let mut raw = Vec::with_capacity(64);
         for row in rows {
             for value in row {
                 raw.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.queue.write_buffer(&params, 0, &raw)?;
+        self.queue.write_buffer_sync(&params, 0, &raw)?;
         Ok(params)
     }
 
@@ -235,12 +238,12 @@ impl Ephekta {
     )]
     fn cv_hist_pass(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        dst: &GrayImage,
-        src: &GrayImage,
-        hist: &Buffer,
-        lut: &Buffer,
-        params: &Buffer,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        dst: &GrayImage<'d>,
+        src: &GrayImage<'d>,
+        hist: &Buffer<'d>,
+        lut: &Buffer<'d>,
+        params: &Buffer<'d>,
         mode: u32,
         dispatch: [u32; 2],
     ) -> Result<()> {
@@ -265,17 +268,24 @@ impl Ephekta {
             .bindless_id(ResourceAccess::Read)
             .ok_or(Error::MissingBindlessId("cv hist params"))?;
         let pipeline = self.pipelines.get(PipelineKind::CvHist)?;
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-hist"));
-        pass.set_pipeline(&pipeline);
-        pass.set_bindings(&[dst_id, src_id, hist_id, lut_id, params_id], &[mode]);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-cv-hist"));
+        let mut pass = pass.set_pipeline(&pipeline);
+        pass.set_bindings(
+            &[dst_id, src_id, hist_id, lut_id, params_id],
+            ngpu::api::encoder::PushWords::new([mode]),
+        );
         pass.declare_uses(&[
-            ResourceUse::texture(&dst.texture, Access::WRITE),
-            ResourceUse::texture(&src.texture, Access::READ | Access::SAMPLED),
-            ResourceUse::buffer(hist, Access::READ | Access::WRITE),
-            ResourceUse::buffer(lut, Access::READ | Access::WRITE),
-            ResourceUse::buffer(params, Access::READ),
+            ResourceUse::texture(&dst.texture, TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(&src.texture, TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::buffer(hist, BufferUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::buffer(lut, BufferUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::buffer(params, BufferUse::COMPUTE_STORAGE_READ),
         ]);
-        pass.dispatch_workgroups(dispatch[0].div_ceil(16), dispatch[1].div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(dispatch[0].div_ceil(16))?,
+            crate::gpu::workgroups(dispatch[1].div_ceil(16))?,
+            crate::gpu::workgroups(1)?,
+        );
         Ok(())
     }
 }

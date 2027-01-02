@@ -11,14 +11,16 @@
 //! so none of them can be judged on that device; real hardware still
 //! runs them.
 
-use ephekta::ngpu::api::{Device, Instance, Queue, RequestAdapterOptions, RuntimeDescriptor};
+use ephekta::ngpu::api::device::{AdapterRequestDesc, Device, Instance, Queue, RuntimeDesc};
 
-/// Acquire a device/queue pair, or `None` when the test should skip.
-pub fn gpu() -> Option<(Device, Queue)> {
+/// Run `f` on a device/queue pair, or skip (returning `None`) when
+/// no suitable adapter exists. The brand `'d` cannot escape, so
+/// the test body lives inside the closure.
+pub fn with_gpu<R>(f: impl for<'d> FnOnce(Device<'d>, Queue<'d>) -> R) -> Option<R> {
     let require = std::env::var_os("EPHEKTA_REQUIRE_GPU").is_some();
     let attempt = (|| {
         let instance = Instance::new()?;
-        let adapter = instance.request_adapter(&RequestAdapterOptions::default())?;
+        let adapter = instance.request_adapter(&AdapterRequestDesc::default())?;
         let info = adapter.get_info();
         eprintln!("adapter: {info:?}");
         if info.name.to_lowercase().contains("paravirtual") {
@@ -29,8 +31,8 @@ pub fn gpu() -> Option<(Device, Queue)> {
             );
             return Ok(None);
         }
-        let runtime = adapter.request_runtime(&RuntimeDescriptor::default())?;
-        Device::new(runtime).map(Some)
+        let runtime = adapter.request_runtime(&RuntimeDesc::default())?;
+        Device::with(runtime, f).map(Some)
     })();
     match attempt {
         Ok(pair) => pair,

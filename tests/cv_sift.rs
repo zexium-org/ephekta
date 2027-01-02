@@ -7,13 +7,15 @@
 use ephekta::Ephekta;
 use ephekta::cv::reference;
 use ephekta::cv::{GrayImage, SiftParams};
-use ephekta::ngpu::api::{
-    Device, Queue, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat, TextureKind,
-};
+use ephekta::ngpu::api::device::{Device, Queue};
+use ephekta::ngpu::api::resource::{TextureDataLayout, TextureFlags, TextureFormat, TextureKind};
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
+#[path = "common/texture.rs"]
+mod common_texture;
+use common_texture::create_texture;
 
 /// Gaussian blobs of several scales on a textured ground:
 /// strong `DoG` extrema at the blob centres.
@@ -40,24 +42,23 @@ fn blob_gray(size: [u32; 2]) -> Vec<f32> {
         .collect()
 }
 
-fn upload_gray(
-    fx: &Ephekta,
-    device: &Device,
-    queue: &Queue,
+fn upload_gray<'d>(
+    fx: &Ephekta<'d>,
+    device: &Device<'d>,
+    queue: &Queue<'d>,
     size: [u32; 2],
     gray: &[f32],
-) -> GrayImage {
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-cv-sift-test"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+) -> GrayImage<'d> {
+    let texture = create_texture(
+        device,
+        Some("ephekta-cv-sift-test"),
+        [size[0], size[1]],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::with_capacity(gray.len() * 16);
     for v in gray {
         for channel in [*v, *v, *v, 1.0] {
@@ -65,7 +66,7 @@ fn upload_gray(
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {
@@ -151,111 +152,113 @@ fn reference_sift_known_values() {
 
 #[test]
 fn sift_pyramid_matches_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [128, 96];
-    let gray = blob_gray(size);
-    let image = upload_gray(&fx, &device, &queue, size, &gray);
-    let params = SiftParams::new().with_octaves(2);
-    let pyramid = fx.cv_sift_pyramid(&image, &params).expect("pyramid");
-    let expected = reference::sift_pyramid(&gray, size, &params);
-    assert_eq!(pyramid.octaves.len(), expected.len());
-    for (octave, expected_octave) in pyramid.octaves.iter().zip(&expected) {
-        assert_eq!(octave.size, expected_octave.size);
-        for (plane, expected_plane) in octave.gaussian.iter().zip(&expected_octave.gaussian) {
-            assert_close(
-                &plane.read_pixels(&fx).expect("readback"),
-                expected_plane,
-                1e-5,
-            );
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [128, 96];
+        let gray = blob_gray(size);
+        let image = upload_gray(&fx, &device, &queue, size, &gray);
+        let params = SiftParams::new().with_octaves(2);
+        let pyramid = fx.cv_sift_pyramid(&image, &params).expect("pyramid");
+        let expected = reference::sift_pyramid(&gray, size, &params);
+        assert_eq!(pyramid.octaves.len(), expected.len());
+        for (octave, expected_octave) in pyramid.octaves.iter().zip(&expected) {
+            assert_eq!(octave.size, expected_octave.size);
+            for (plane, expected_plane) in octave.gaussian.iter().zip(&expected_octave.gaussian) {
+                assert_close(
+                    &plane.read_pixels(&fx).expect("readback"),
+                    expected_plane,
+                    1e-5,
+                );
+            }
+            for (plane, expected_plane) in octave.dog.iter().zip(&expected_octave.dog) {
+                assert_close(
+                    &plane.read_pixels(&fx).expect("readback"),
+                    expected_plane,
+                    1e-5,
+                );
+            }
         }
-        for (plane, expected_plane) in octave.dog.iter().zip(&expected_octave.dog) {
-            assert_close(
-                &plane.read_pixels(&fx).expect("readback"),
-                expected_plane,
-                1e-5,
-            );
-        }
-    }
+    });
 }
 
 #[test]
 fn sift_detect_and_match_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let size = [128, 96];
-    let gray = blob_gray(size);
-    let image = upload_gray(&fx, &device, &queue, size, &gray);
-    let params = SiftParams::new();
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let size = [128, 96];
+        let gray = blob_gray(size);
+        let image = upload_gray(&fx, &device, &queue, size, &gray);
+        let params = SiftParams::new();
 
-    let features = fx
-        .cv_sift_detect_and_compute(&image, &params)
-        .expect("detect and compute");
-    let (expected_keypoints, expected_descriptors) =
-        reference::sift_detect_and_compute(&gray, size, &params);
-    assert_eq!(
-        features.keypoints.len(),
-        expected_keypoints.len(),
-        "gpu {:?} vs cpu {:?}",
-        features.keypoints,
-        expected_keypoints
-    );
-    for (kp, expected) in features.keypoints.iter().zip(&expected_keypoints) {
-        assert!((kp.x - expected.x).abs() < 0.05, "{kp:?} vs {expected:?}");
-        assert!((kp.y - expected.y).abs() < 0.05, "{kp:?} vs {expected:?}");
-        assert!(
-            (kp.size - expected.size).abs() < 0.1,
-            "{kp:?} vs {expected:?}"
+        let features = fx
+            .cv_sift_detect_and_compute(&image, &params)
+            .expect("detect and compute");
+        let (expected_keypoints, expected_descriptors) =
+            reference::sift_detect_and_compute(&gray, size, &params);
+        assert_eq!(
+            features.keypoints.len(),
+            expected_keypoints.len(),
+            "gpu {:?} vs cpu {:?}",
+            features.keypoints,
+            expected_keypoints
         );
-        assert!(
-            (kp.response - expected.response).abs() < 1e-4,
-            "{kp:?} vs {expected:?}"
-        );
-        assert_eq!((kp.octave, kp.layer), (expected.octave, expected.layer));
-        let angle_diff = (kp.angle - expected.angle).abs();
-        assert!(
-            angle_diff < 1.0 || angle_diff > 359.0,
-            "{kp:?} vs {expected:?}"
-        );
-    }
-    for (descriptor, expected) in features.descriptors.iter().zip(&expected_descriptors) {
-        assert_close(descriptor, expected, 2.0);
-    }
+        for (kp, expected) in features.keypoints.iter().zip(&expected_keypoints) {
+            assert!((kp.x - expected.x).abs() < 0.05, "{kp:?} vs {expected:?}");
+            assert!((kp.y - expected.y).abs() < 0.05, "{kp:?} vs {expected:?}");
+            assert!(
+                (kp.size - expected.size).abs() < 0.1,
+                "{kp:?} vs {expected:?}"
+            );
+            assert!(
+                (kp.response - expected.response).abs() < 1e-4,
+                "{kp:?} vs {expected:?}"
+            );
+            assert_eq!((kp.octave, kp.layer), (expected.octave, expected.layer));
+            let angle_diff = (kp.angle - expected.angle).abs();
+            assert!(
+                angle_diff < 1.0 || angle_diff > 359.0,
+                "{kp:?} vs {expected:?}"
+            );
+        }
+        for (descriptor, expected) in features.descriptors.iter().zip(&expected_descriptors) {
+            assert_close(descriptor, expected, 2.0);
+        }
 
-    // Matching: GPU scan + ratio/cross-check equals the
-    // CPU reference, self-match included.
-    for (ratio, cross_check) in [(0.8, false), (0.8, true), (1.0, true)] {
-        let matches = fx
-            .cv_sift_match(
+        // Matching: GPU scan + ratio/cross-check equals the
+        // CPU reference, self-match included.
+        for (ratio, cross_check) in [(0.8, false), (0.8, true), (1.0, true)] {
+            let matches = fx
+                .cv_sift_match(
+                    &features.descriptors,
+                    &features.descriptors,
+                    ratio,
+                    cross_check,
+                )
+                .expect("match");
+            let expected = reference::sift_match(
                 &features.descriptors,
                 &features.descriptors,
                 ratio,
                 cross_check,
-            )
-            .expect("match");
-        let expected = reference::sift_match(
-            &features.descriptors,
-            &features.descriptors,
-            ratio,
-            cross_check,
-        );
-        assert_eq!(
-            matches.len(),
-            expected.len(),
-            "ratio={ratio} cross={cross_check}"
-        );
-        for (m, e) in matches.iter().zip(&expected) {
-            assert_eq!((m.query, m.train), (e.query, e.train));
-            assert!((m.distance - e.distance).abs() < 1e-3);
+            );
+            assert_eq!(
+                matches.len(),
+                expected.len(),
+                "ratio={ratio} cross={cross_check}"
+            );
+            for (m, e) in matches.iter().zip(&expected) {
+                assert_eq!((m.query, m.train), (e.query, e.train));
+                assert!((m.distance - e.distance).abs() < 1e-3);
+            }
         }
-    }
 
-    // Invalid parameters are rejected.
-    assert!(fx.cv_sift_pyramid(&image, &params.with_layers(0)).is_err());
-    assert!(fx.cv_sift_pyramid(&image, &params.with_sigma(0.0)).is_err());
-    assert!(
-        fx.cv_sift_detect_and_compute(&image, &params.with_edge_threshold(-1.0))
-            .is_err()
-    );
-    assert!(fx.cv_sift_match(&[], &[], f32::NAN, false).is_err());
+        // Invalid parameters are rejected.
+        assert!(fx.cv_sift_pyramid(&image, &params.with_layers(0)).is_err());
+        assert!(fx.cv_sift_pyramid(&image, &params.with_sigma(0.0)).is_err());
+        assert!(
+            fx.cv_sift_detect_and_compute(&image, &params.with_edge_threshold(-1.0))
+                .is_err()
+        );
+        assert!(fx.cv_sift_match(&[], &[], f32::NAN, false).is_err());
+    });
 }

@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
 use ephekta::{Ephekta, FrameDesc, Light, LightingOptions, LitQuad, Output, ToneMap};
 
 fn desc() -> FrameDesc {
@@ -38,55 +38,59 @@ fn sun() -> Light {
 
 #[test]
 fn lit_quad_is_brighter_than_background() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let quads = [LitQuad::new([32.0, 32.0, 10.0], [20.0, 20.0], [1.0; 3])];
-    let px = render(&fx, &quads, &[sun()], LightingOptions::default());
-    let center = px[32 * 64 + 32];
-    let corner = px[0];
-    assert!(center[0] > 0.5, "center {center:?}");
-    assert!(corner[0].abs() < 1e-4, "corner {corner:?}");
-    assert!(px.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let quads = [LitQuad::new([32.0, 32.0, 10.0], [20.0, 20.0], [1.0; 3])];
+        let px = render(&fx, &quads, &[sun()], LightingOptions::default());
+        let center = px[32 * 64 + 32];
+        let corner = px[0];
+        assert!(center[0] > 0.5, "center {center:?}");
+        assert!(corner[0].abs() < 1e-4, "corner {corner:?}");
+        assert!(px.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    });
 }
 
 #[test]
 fn occluder_casts_shadow() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let floor = LitQuad::new([32.0, 32.0, 10.0], [30.0, 30.0], [1.0; 3]);
-    let blocker = LitQuad::new([32.0, 32.0, 0.0], [10.0, 10.0], [0.0; 3]);
-    let options = LightingOptions::new()
-        .with_shadow_samples(1)
-        .with_denoise_iterations(0)
-        .with_temporal_alpha(1.0);
-    // Beside the blocker the floor is lit; the blocker itself is black.
-    let px = render(&fx, &[floor, blocker], &[sun()], options);
-    assert!(px[8 * 64 + 8][0] > 0.5, "lit floor {:?}", px[8 * 64 + 8]);
-    assert!(px[32 * 64 + 32][0] < 0.2, "blocker {:?}", px[32 * 64 + 32]);
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let floor = LitQuad::new([32.0, 32.0, 10.0], [30.0, 30.0], [1.0; 3]);
+        let blocker = LitQuad::new([32.0, 32.0, 0.0], [10.0, 10.0], [0.0; 3]);
+        let options = LightingOptions::new()
+            .with_shadow_samples(1)
+            .with_denoise_iterations(0)
+            .with_temporal_alpha(1.0);
+        // Beside the blocker the floor is lit; the blocker itself is black.
+        let px = render(&fx, &[floor, blocker], &[sun()], options);
+        assert!(px[8 * 64 + 8][0] > 0.5, "lit floor {:?}", px[8 * 64 + 8]);
+        assert!(px[32 * 64 + 32][0] < 0.2, "blocker {:?}", px[32 * 64 + 32]);
+    });
 }
 
 #[test]
 fn temporal_accumulation_is_stable() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let quads = [LitQuad::new([32.0, 32.0, 10.0], [20.0, 20.0], [0.8; 3])];
-    let first = render(&fx, &quads, &[sun()], LightingOptions::default());
-    let second = render(&fx, &quads, &[sun()], LightingOptions::default());
-    let a = first[32 * 64 + 32][0];
-    let b = second[32 * 64 + 32][0];
-    assert!((a - b).abs() < 0.05, "temporal drift {a} -> {b}");
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let quads = [LitQuad::new([32.0, 32.0, 10.0], [20.0, 20.0], [0.8; 3])];
+        let first = render(&fx, &quads, &[sun()], LightingOptions::default());
+        let second = render(&fx, &quads, &[sun()], LightingOptions::default());
+        let a = first[32 * 64 + 32][0];
+        let b = second[32 * 64 + 32][0];
+        assert!((a - b).abs() < 0.05, "temporal drift {a} -> {b}");
+    });
 }
 
 #[test]
 fn invalid_lighting_is_error() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    let mut frame = fx.begin(desc()).expect("begin");
-    let mut quad = LitQuad::new([0.0; 3], [1.0; 2], [1.0; 3]);
-    quad.ior = 0.5;
-    assert!(
-        frame
-            .lighting(&[quad], &[], LightingOptions::default())
-            .is_err()
-    );
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        let mut frame = fx.begin(desc()).expect("begin");
+        let mut quad = LitQuad::new([0.0; 3], [1.0; 2], [1.0; 3]);
+        quad.ior = 0.5;
+        assert!(
+            frame
+                .lighting(&[quad], &[], LightingOptions::default())
+                .is_err()
+        );
+    });
 }

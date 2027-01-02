@@ -7,7 +7,9 @@
 //! textures that [`crate::Effect::DepthOfField`] and
 //! [`crate::Effect::MotionBlur`] read.
 
-use ngpu::api::{Access, ResourceAccess, ResourceUse, Texture};
+use crate::gpu::Texture;
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::ResourceAccess;
 
 use crate::graph::Pass;
 use crate::{Blend, Error, Frame, FrameOp, Light, Mesh, PipelineKind, Result, SharedTexture};
@@ -20,18 +22,18 @@ pub const FAR_DEPTH: f32 = 60_000.0;
 
 /// Solid geometry of a plane, in place of the flat sheet.
 #[derive(Clone)]
-pub struct Surface {
+pub struct Surface<'d> {
     /// What rays toward other planes hit.
-    pub mesh: Mesh,
+    pub mesh: Mesh<'d>,
     /// Frame-sized depth of the visible surface per pixel (R).
-    pub depth: Texture,
+    pub depth: Texture<'d>,
 }
 
 /// One image in the scene.
 #[derive(Clone)]
-pub struct Plane {
+pub struct Plane<'d> {
     /// Frame-sized premultiplied RGBA.
-    pub image: Texture,
+    pub image: Texture<'d>,
     /// Depth at the frame center in pixels; smaller is nearer.
     pub depth: f32,
     /// Depth change per pixel in x and y.
@@ -44,12 +46,12 @@ pub struct Plane {
     /// Mirror reflection weight in `0..=1`.
     pub reflectivity: f32,
     /// Makes the plane solid; `depth` and `slope` are then unused.
-    pub surface: Option<Surface>,
+    pub surface: Option<Surface<'d>>,
 }
 
-impl Plane {
+impl<'d> Plane<'d> {
     #[must_use]
-    pub const fn new(image: Texture, depth: f32) -> Self {
+    pub const fn new(image: Texture<'d>, depth: f32) -> Self {
         Self {
             image,
             depth,
@@ -71,7 +73,7 @@ impl Plane {
             .chain(&matrix_y)
             .chain(&self.velocity.1)
             .all(|v| v.is_finite());
-        let frame_sized = |texture: &Texture| [texture.width(), texture.height()] == size;
+        let frame_sized = |texture: &Texture<'d>| [texture.width(), texture.height()] == size;
         let fits = frame_sized(&self.image)
             && self.surface.as_ref().is_none_or(|surface| {
                 frame_sized(&surface.depth) && frame_sized(&surface.mesh.image)
@@ -131,22 +133,22 @@ impl PlaneLighting {
 
 /// Textures written by a plane pass, for effects of the same frame.
 #[derive(Clone)]
-pub struct PlaneBuffers {
+pub struct PlaneBuffers<'d> {
     /// Depth of the nearest solid plane per pixel (R).
-    pub depth: Texture,
+    pub depth: Texture<'d>,
     /// Velocity of that plane in pixels per frame (RG).
-    pub velocity: Texture,
+    pub velocity: Texture<'d>,
 }
 
 /// A recorded plane pass and the textures it writes.
-pub struct PlaneScene {
-    planes: Vec<Plane>,
+pub struct PlaneScene<'d> {
+    planes: Vec<Plane<'d>>,
     lighting: Option<PlaneLighting>,
-    depth: SharedTexture,
-    velocity: SharedTexture,
+    depth: SharedTexture<'d>,
+    velocity: SharedTexture<'d>,
 }
 
-impl Frame<'_> {
+impl<'d> Frame<'d, '_> {
     /// Ray-trace and composite depth planes into the working image,
     /// replacing it; record it before layers and effects. The
     /// returned textures feed depth of field and motion blur.
@@ -157,9 +159,9 @@ impl Frame<'_> {
     /// values or lights, or texture creation failure.
     pub fn planes(
         &mut self,
-        planes: &[Plane],
+        planes: &[Plane<'d>],
         lighting: Option<PlaneLighting>,
-    ) -> Result<PlaneBuffers> {
+    ) -> Result<PlaneBuffers<'d>> {
         if planes.len() > MAX_PLANES {
             return Err(Error::InvalidLayer("too many planes"));
         }
@@ -186,16 +188,17 @@ impl Frame<'_> {
     }
 
     /// The plane buffer of `planes.slang`.
-    fn plane_lanes(planes: &[Plane]) -> Result<Vec<[f32; 4]>> {
+    fn plane_lanes(planes: &[Plane<'d>]) -> Result<Vec<[f32; 4]>> {
         let mut lanes: Vec<[f32; 4]> = Vec::with_capacity(planes.len() * 5);
-        let slot = |texture: &Texture| {
+        let slot = |texture: &Texture<'d>| {
             texture
                 .bindless_id(ResourceAccess::Read, 0)
-                .map(ngpu::api::BindlessId::get)
+                .map(ngpu::api::encoder::PushWord::into_word)
                 .ok_or(Error::MissingBindlessId("plane"))
         };
-        let buffer_slot = |buffer: &ngpu::api::Buffer| {
-            Self::buffer_id(buffer, ResourceAccess::Read, "mesh").map(ngpu::api::BindlessId::get)
+        let buffer_slot = |buffer: &crate::gpu::Buffer<'d>| {
+            Self::buffer_id(buffer, ResourceAccess::Read, "mesh")
+                .map(ngpu::api::encoder::PushWord::into_word)
         };
         for plane in planes {
             let surface = plane
@@ -217,9 +220,9 @@ impl Frame<'_> {
 
     pub(crate) fn encode_planes(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        scene: &PlaneScene,
-    ) -> Result<SharedTexture> {
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        scene: &PlaneScene<'d>,
+    ) -> Result<SharedTexture<'d>> {
         let size = [
             scene.depth.texture().width(),
             scene.depth.texture().height(),
@@ -273,32 +276,36 @@ impl Frame<'_> {
             Self::buffer_id(&params_buf, ResourceAccess::Read, "plane params")?,
         ];
         self.note_pass();
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-planes"));
-        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Planes)?);
-        pass.set_bindings(&ids, &[]);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-planes"));
+        let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Planes)?);
+        pass.set_bindings(&ids[..], ngpu::api::encoder::PushWords::EMPTY);
         let mut uses = vec![
-            ResourceUse::texture(output.texture(), Access::WRITE),
-            ResourceUse::texture(scene.depth.texture(), Access::WRITE),
-            ResourceUse::texture(scene.velocity.texture(), Access::WRITE),
-            ResourceUse::buffer(&planes_buf, Access::READ),
-            ResourceUse::buffer(&lights_buf, Access::READ),
-            ResourceUse::buffer(&params_buf, Access::READ),
+            ResourceUse::texture(output.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(scene.depth.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(scene.velocity.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::buffer(&planes_buf, BufferUse::COMPUTE_STORAGE_READ),
+            ResourceUse::buffer(&lights_buf, BufferUse::COMPUTE_STORAGE_READ),
+            ResourceUse::buffer(&params_buf, BufferUse::COMPUTE_STORAGE_READ),
         ];
         for plane in &scene.planes {
-            let read = Access::READ | Access::SAMPLED;
+            let read = TextureUse::COMPUTE_SAMPLED_READ;
             uses.push(ResourceUse::texture(&plane.image, read));
             if let Some(surface) = &plane.surface {
                 uses.extend([
                     ResourceUse::texture(&surface.depth, read),
                     ResourceUse::texture(&surface.mesh.image, read),
-                    ResourceUse::buffer(&surface.mesh.geometry, Access::READ),
-                    ResourceUse::buffer(&surface.mesh.nodes, Access::READ),
+                    ResourceUse::buffer(&surface.mesh.geometry, BufferUse::COMPUTE_STORAGE_READ),
+                    ResourceUse::buffer(&surface.mesh.nodes, BufferUse::COMPUTE_STORAGE_READ),
                 ]);
             }
         }
         pass.declare_uses(&uses);
         self.note_dispatch(groups_x, groups_y, 1);
-        pass.dispatch_workgroups(groups_x, groups_y, 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(groups_x)?,
+            crate::gpu::workgroups(groups_y)?,
+            crate::gpu::workgroups(1)?,
+        );
         drop(pass);
         Ok(output)
     }

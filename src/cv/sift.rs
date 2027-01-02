@@ -59,12 +59,14 @@ pub use types::{
 
 use std::time::Duration;
 
-use ngpu::api::{Access, Buffer, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse};
+use crate::gpu::Buffer;
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use super::{BorderMode, GrayImage};
 use crate::{Ephekta, Error, PipelineKind, Result};
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Build the Gaussian/DoG scale space of a gray image.
     /// Fire and forget: later work on the queue is ordered
     /// after it.
@@ -73,7 +75,11 @@ impl Ephekta {
     ///
     /// [`Error::InvalidCv`] for parameters outside their
     /// documented ranges; dispatch failure otherwise.
-    pub fn cv_sift_pyramid(&self, src: &GrayImage, params: &SiftParams) -> Result<SiftPyramid> {
+    pub fn cv_sift_pyramid(
+        &self,
+        src: &GrayImage<'d>,
+        params: &SiftParams,
+    ) -> Result<SiftPyramid<'d>> {
         params.validate()?;
         let octaves = params.octave_count(src.size());
         let mut result = Vec::with_capacity(octaves as usize);
@@ -94,7 +100,7 @@ impl Ephekta {
         Ok(SiftPyramid { octaves: result })
     }
 
-    fn sift_octave(&self, base: &GrayImage, params: &SiftParams) -> Result<SiftOctave> {
+    fn sift_octave(&self, base: &GrayImage<'d>, params: &SiftParams) -> Result<SiftOctave<'d>> {
         let size = base.size();
         let mut gaussian = Vec::with_capacity(params.layers as usize + 3);
         let base_kernel = gaussian_kernel(incremental_sigma(params, 0));
@@ -137,7 +143,7 @@ impl Ephekta {
     /// As [`Self::cv_sift_detect_and_compute`].
     pub fn cv_sift_detect(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         params: &SiftParams,
     ) -> Result<Vec<SiftKeypoint>> {
         Ok(self.cv_sift_detect_and_compute(src, params)?.keypoints)
@@ -159,7 +165,7 @@ impl Ephekta {
     /// otherwise.
     pub fn cv_sift_detect_and_compute(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         params: &SiftParams,
     ) -> Result<SiftFeatures> {
         params.validate()?;
@@ -198,7 +204,7 @@ impl Ephekta {
         self.sift_describe(&pyramid, &candidates, params)
     }
 
-    fn sift_subtract(&self, a: &GrayImage, b: &GrayImage) -> Result<GrayImage> {
+    fn sift_subtract(&self, a: &GrayImage<'d>, b: &GrayImage<'d>) -> Result<GrayImage<'d>> {
         let size = a.size();
         let dst = self.cv_create_gray(size)?;
         let dummy = self.sift_dummy_buffer()?;
@@ -224,7 +230,7 @@ impl Ephekta {
         Ok(dst)
     }
 
-    fn sift_downsample(&self, src: &GrayImage) -> Result<GrayImage> {
+    fn sift_downsample(&self, src: &GrayImage<'d>) -> Result<GrayImage<'d>> {
         let size = src.size();
         let dst_size = [size[0].div_ceil(2), size[1].div_ceil(2)];
         let dst = self.cv_create_gray(dst_size)?;
@@ -257,34 +263,34 @@ impl Ephekta {
         Ok(dst)
     }
 
-    pub(crate) fn sift_dummy_buffer(&self) -> Result<Buffer> {
-        Ok(self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-sift-dummy"),
-            size: 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?)
+    pub(crate) fn sift_dummy_buffer(&self) -> Result<Buffer<'d>> {
+        crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-sift-dummy"),
+            16,
+            16,
+            BufferUsage::COPY_SRC,
+        )
     }
 
-    pub(crate) fn sift_dummy_counter(&self) -> Result<Buffer> {
-        Ok(self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-sift-dummy-counter"),
-            size: 4,
-            kind: BufferKind::Scattered,
-            element_stride: Some(4),
-            flags: BufferFlags::COPY_SRC,
-        })?)
+    pub(crate) fn sift_dummy_counter(&self) -> Result<Buffer<'d>> {
+        crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-sift-dummy-counter"),
+            4,
+            4,
+            BufferUsage::COPY_SRC,
+        )
     }
 
-    pub(crate) fn sift_buffer(&self, label: &str, float4_count: u32) -> Result<Buffer> {
-        Ok(self.device.create_buffer(&BufferDesc {
-            label: Some(label),
-            size: u64::from(float4_count.max(1)) * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?)
+    pub(crate) fn sift_buffer(&self, label: &str, float4_count: u32) -> Result<Buffer<'d>> {
+        crate::gpu::create_buffer(
+            &self.device,
+            Some(label),
+            u64::from(float4_count.max(1)) * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )
     }
 
     /// Record one `cv_sift.slang` dispatch and submit it.
@@ -296,11 +302,11 @@ impl Ephekta {
     )]
     pub(crate) fn sift_pass(
         &self,
-        dst: &GrayImage,
-        planes: &[&GrayImage; 5],
-        points: &Buffer,
-        counter: &Buffer,
-        desc: &Buffer,
+        dst: &GrayImage<'d>,
+        planes: &[&GrayImage<'d>; 5],
+        points: &Buffer<'d>,
+        counter: &Buffer<'d>,
+        desc: &Buffer<'d>,
         params: &[f32; 8],
         mode: u32,
         dispatch: [u32; 2],
@@ -310,7 +316,7 @@ impl Ephekta {
         for value in params {
             raw.extend_from_slice(&value.to_le_bytes());
         }
-        self.queue.write_buffer(&params_buf, 0, &raw)?;
+        self.queue.write_buffer_sync(&params_buf, 0, &raw)?;
 
         let dst_id = dst
             .texture
@@ -348,26 +354,42 @@ impl Ephekta {
                 .ok_or(Error::MissingBindlessId("cv sift params"))?,
         );
         let pipeline = self.pipelines.get(PipelineKind::CvSift)?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-sift"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-sift"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-sift"));
-            pass.set_pipeline(&pipeline);
-            pass.set_bindings(&ids, &[mode]);
-            let mut uses = vec![ResourceUse::texture(&dst.texture, Access::WRITE)];
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-sift"));
+            let mut pass = pass.set_pipeline(&pipeline);
+            pass.set_bindings(&ids[..], ngpu::api::encoder::PushWords::new([mode]));
+            let mut uses = vec![ResourceUse::texture(
+                &dst.texture,
+                TextureUse::COMPUTE_STORAGE_WRITE,
+            )];
             for plane in planes {
                 uses.push(ResourceUse::texture(
                     &plane.texture,
-                    Access::READ | Access::SAMPLED,
+                    TextureUse::COMPUTE_SAMPLED_READ,
                 ));
             }
-            uses.push(ResourceUse::buffer(points, Access::READ | Access::WRITE));
-            uses.push(ResourceUse::buffer(counter, Access::READ | Access::WRITE));
-            uses.push(ResourceUse::buffer(desc, Access::READ | Access::WRITE));
-            uses.push(ResourceUse::buffer(&params_buf, Access::READ));
+            uses.push(ResourceUse::buffer(
+                points,
+                BufferUse::COMPUTE_STORAGE_WRITE,
+            ));
+            uses.push(ResourceUse::buffer(
+                counter,
+                BufferUse::COMPUTE_STORAGE_WRITE,
+            ));
+            uses.push(ResourceUse::buffer(desc, BufferUse::COMPUTE_STORAGE_WRITE));
+            uses.push(ResourceUse::buffer(
+                &params_buf,
+                BufferUse::COMPUTE_STORAGE_READ,
+            ));
             pass.declare_uses(&uses);
-            pass.dispatch_workgroups(dispatch[0].div_ceil(16), dispatch[1].div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(dispatch[0].div_ceil(16))?,
+                crate::gpu::workgroups(dispatch[1].div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(())
     }
 
@@ -375,9 +397,7 @@ impl Ephekta {
         // A zero-size readback on a fresh buffer orders after
         // all prior work on the queue; simpler: submit an
         // empty encoder and wait on it.
-        let encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-sift-wait"));
+        let encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-sift-wait"));
         let index = self.queue.submit([encoder.finish()?])?;
         self.queue.wait_timeout(index, Duration::from_secs(30))?;
         Ok(())

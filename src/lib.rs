@@ -47,6 +47,15 @@
 //! [`Ephekta::with_pipeline_cache`]) so a preview/export pair does
 //! not compile the same shaders twice.
 //!
+//! Every ephekta type holding an ngpu resource carries ngpu's
+//! device brand `'d` (for example [`Ephekta`], [`Frame`],
+//! [`OutputFrame`]): construct and use them inside
+//! `ngpu::api::device::Device::with`, and resources from another
+//! device cannot be passed in. Texture and buffer kinds are
+//! erased for storage, so caller textures enter as
+//! `Texture<'d, AnyTextureKind>` (typed textures convert with
+//! `erase_kind()`).
+//!
 //! [`ngpu`] is re-exported and deliberately tracks ngpu's latest
 //! main (no version pin), so ngpu API changes flow through this
 //! crate; the re-export exists so callers name the exact ngpu types
@@ -63,6 +72,7 @@ mod frame_lighting;
 mod frame_ops;
 mod frame_post;
 pub mod geometry;
+mod gpu;
 mod graph;
 pub mod import;
 mod layer;
@@ -87,10 +97,11 @@ pub use mesh::{Extrusion, Mesh};
 /// The ngpu this crate was built against, re-exported so callers
 /// name identical types. Tracks ngpu latest main; see crate docs.
 pub use ngpu;
-pub use ngpu::api::video::{PlanarVideoFrame, VideoFormat};
-pub use ngpu::api::{
-    DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle, SubmissionIndex,
+pub use ngpu::api::device::SubmissionIndex;
+pub use ngpu::api::resource::{
+    DmaBufPlane, ExternalFence, ExternalFenceHandle, ExternalHandle, NativeHandle,
 };
+pub use ngpu::api::video::{Nv12Frame, P010Frame, PlanarVideoFrame, VideoFormat, Yuv420pFrame};
 pub use planes::{FAR_DEPTH, MAX_PLANES, Plane, PlaneBuffers, PlaneLighting, Surface};
 pub use post::Effect;
 pub use temporal::{TaaOptions, UpscaleOptions};

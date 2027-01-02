@@ -1,17 +1,16 @@
+use crate::gpu::Texture;
 use crate::{
     CropRect, Error, Finished, Frame, LayerRecord, OutputFrame, PipelineKind, PlanarOutputDesc,
     PlanarOutputFrame, Range, Result, SharedTexture, TargetFrame, WorkingSpace, chroma_siting_code,
     layer_dispatch_rect, matrix_code, planar_plane_layout, primaries_code, transfer_code,
     validate_output_target, validate_planar_planes, validate_planar_size,
 };
-use ngpu::api::{
-    Access, ResourceAccess, ResourceUse, Texture, TextureDesc, TextureFlags, TextureFormat,
-    TextureKind,
-};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{ResourceAccess, TextureFlags, TextureFormat, TextureKind};
 use std::time::Duration;
 use std::time::Instant;
 
-impl Frame<'_> {
+impl<'d> Frame<'d, '_> {
     /// Finish the frame: clear, execute recorded operations in
     /// recording order, convert to the
     /// output space, submit, and return the output texture with its
@@ -32,7 +31,7 @@ impl Frame<'_> {
     /// on first use of a phase — shader compilation / pipeline
     /// creation failure for that phase's pipeline (pipelines are
     /// lazy; see [`crate::PipelineCache`]).
-    pub fn finish(self) -> Result<OutputFrame> {
+    pub fn finish(self) -> Result<OutputFrame<'d>> {
         let finished = self.finish_impl(None)?;
         // finish_impl without a target always returns the pooled
         // output texture; the error arm is unreachable by construction.
@@ -75,7 +74,7 @@ impl Frame<'_> {
     /// [`Error::InvalidOutputTarget`] for an unsuitable target
     /// (checked before any GPU work is encoded), otherwise as
     /// [`crate::Frame::finish`].
-    pub fn finish_to(self, target: &Texture) -> Result<TargetFrame> {
+    pub fn finish_to(self, target: &Texture<'d>) -> Result<TargetFrame<'d>> {
         validate_output_target(target, self.final_size())?;
         let finished = self.finish_impl(Some(target))?;
         Ok(TargetFrame {
@@ -94,7 +93,11 @@ impl Frame<'_> {
     /// waiting. On timeout the submission is not cancelled, but the
     /// result is not returned; prefer [`crate::Frame::finish_to`] +
     /// [`crate::TargetFrame::wait_timeout`] when a retryable wait is needed.
-    pub fn finish_to_and_wait(self, target: &Texture, timeout: Duration) -> Result<TargetFrame> {
+    pub fn finish_to_and_wait(
+        self,
+        target: &Texture<'d>,
+        timeout: Duration,
+    ) -> Result<TargetFrame<'d>> {
         let queue = self.fx.queue.clone();
         let out = self.finish_to(target)?;
         queue.wait_timeout(out.fence, timeout)?;
@@ -123,7 +126,7 @@ impl Frame<'_> {
     /// [`Error::InvalidOutputTarget`] for an odd finished size or an
     /// unsuitable `desc` (checked before any GPU work is encoded),
     /// otherwise as [`crate::Frame::finish`].
-    pub fn finish_planar(self, desc: PlanarOutputDesc) -> Result<PlanarOutputFrame> {
+    pub fn finish_planar(self, desc: PlanarOutputDesc) -> Result<PlanarOutputFrame<'d>> {
         desc.validate()?;
         validate_planar_size(self.final_size())?;
         let planes = planar_plane_layout(desc.format, self.final_size())
@@ -131,17 +134,17 @@ impl Frame<'_> {
             .map(|(size, formats)| {
                 // Packed-byte layout (first listed) for P010.
                 let format = formats.first().copied().unwrap_or(TextureFormat::R8Unorm);
-                Ok(self.fx.device.create_texture(&TextureDesc {
-                    label: Some("ephekta-planar-plane"),
-                    width: size[0],
-                    height: size[1],
+                crate::gpu::create_texture(
+                    &self.fx.device,
+                    Some("ephekta-planar-plane"),
+                    [size[0], size[1]],
                     format,
-                    kind: TextureKind::DirectInterpolated,
-                    flags: TextureFlags::COPY_SRC,
-                    mip_levels: 1,
-                })?)
+                    TextureKind::DirectInterpolated,
+                    TextureFlags::COPY_SRC,
+                    1,
+                )
             })
-            .collect::<Result<Vec<Texture>>>()?;
+            .collect::<Result<Vec<Texture<'d>>>>()?;
         let finished = self.finish_planar_impl(desc, &planes)?;
         Ok(PlanarOutputFrame {
             planes,
@@ -166,7 +169,7 @@ impl Frame<'_> {
         self,
         desc: PlanarOutputDesc,
         timeout: Duration,
-    ) -> Result<PlanarOutputFrame> {
+    ) -> Result<PlanarOutputFrame<'d>> {
         let queue = self.fx.queue.clone();
         let out = self.finish_planar(desc)?;
         queue.wait_timeout(out.fence, timeout)?;
@@ -196,8 +199,8 @@ impl Frame<'_> {
     pub fn finish_to_planar(
         self,
         desc: PlanarOutputDesc,
-        planes: &[Texture],
-    ) -> Result<TargetFrame> {
+        planes: &[Texture<'d>],
+    ) -> Result<TargetFrame<'d>> {
         desc.validate()?;
         validate_planar_planes(desc.format, planes, self.final_size())?;
         let finished = self.finish_planar_impl(desc, planes)?;
@@ -219,9 +222,9 @@ impl Frame<'_> {
     pub fn finish_to_planar_and_wait(
         self,
         desc: PlanarOutputDesc,
-        planes: &[Texture],
+        planes: &[Texture<'d>],
         timeout: Duration,
-    ) -> Result<TargetFrame> {
+    ) -> Result<TargetFrame<'d>> {
         let queue = self.fx.queue.clone();
         let out = self.finish_to_planar(desc, planes)?;
         queue.wait_timeout(out.fence, timeout)?;
@@ -231,8 +234,8 @@ impl Frame<'_> {
     pub(crate) fn finish_planar_impl(
         mut self,
         desc: PlanarOutputDesc,
-        planes: &[Texture],
-    ) -> Result<Finished> {
+        planes: &[Texture<'d>],
+    ) -> Result<Finished<'d>> {
         let started = Instant::now();
         let pipelines_before = self.fx.pipelines.created_count();
         let (mut encoder, working, working_read_id, final_size, _retained) = self.encode_ops()?;
@@ -265,10 +268,10 @@ impl Frame<'_> {
     #[expect(clippy::cast_precision_loss)]
     pub(crate) fn encode_layer(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: &SharedTexture,
-        layer: &LayerRecord,
-        retained: &mut Vec<ngpu::api::Buffer>,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: &SharedTexture<'d>,
+        layer: &LayerRecord<'d>,
+        retained: &mut Vec<crate::gpu::Buffer<'d>>,
     ) -> Result<()> {
         let [w, h] = [working.texture().width(), working.texture().height()];
         let working_id = working
@@ -335,7 +338,7 @@ impl Frame<'_> {
         for word in words {
             raw.extend_from_slice(&word.to_le_bytes());
         }
-        self.fx.queue.write_buffer(&params, 0, &raw)?;
+        self.fx.queue.write_buffer_sync(&params, 0, &raw)?;
         let mut ids = [working_id; 5];
         for (slot, plane) in ids.iter_mut().skip(1).take(3).zip(&layer.planes) {
             *slot = plane
@@ -344,22 +347,26 @@ impl Frame<'_> {
         }
         ids[4] = Self::buffer_id(&params, ResourceAccess::Read, "composite params")?;
         self.note_pass();
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-composite"));
-        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Composite)?);
-        pass.set_bindings(&ids, &[]);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-composite"));
+        let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Composite)?);
+        pass.set_bindings(&ids[..], ngpu::api::encoder::PushWords::EMPTY);
         let mut uses = vec![
-            ResourceUse::texture(working.texture(), Access::READ | Access::WRITE),
-            ResourceUse::buffer(&params, Access::READ),
+            ResourceUse::texture(working.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::buffer(&params, BufferUse::COMPUTE_STORAGE_READ),
         ];
         uses.extend(
             layer
                 .planes
                 .iter()
-                .map(|plane| ResourceUse::texture(plane, Access::READ | Access::SAMPLED)),
+                .map(|plane| ResourceUse::texture(plane, TextureUse::COMPUTE_SAMPLED_READ)),
         );
         pass.declare_uses(&uses);
         self.note_dispatch(rect[2].div_ceil(16), rect[3].div_ceil(16), 1);
-        pass.dispatch_workgroups(rect[2].div_ceil(16), rect[3].div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(rect[2].div_ceil(16))?,
+            crate::gpu::workgroups(rect[3].div_ceil(16))?,
+            crate::gpu::workgroups(1)?,
+        );
         drop(pass);
         retained.push(params);
         Ok(())

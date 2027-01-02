@@ -1,21 +1,20 @@
+use crate::gpu::Texture;
 use crate::{Effect, Error, Frame, PipelineKind, Result, SharedTexture};
-use ngpu::api::{
-    Access, ResourceAccess, ResourceUse, Texture, TextureDesc, TextureFlags, TextureFormat,
-    TextureKind,
-};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{ResourceAccess, TextureFlags, TextureFormat, TextureKind};
 use std::sync::Arc;
 
-impl Frame<'_> {
-    pub(crate) fn acquire(&self, label: &'static str, size: [u32; 2]) -> Result<SharedTexture> {
-        let texture = self.fx.pool.acquire(&TextureDesc {
-            label: Some(label),
-            width: size[0].max(1),
-            height: size[1].max(1),
-            format: TextureFormat::Rgba16Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })?;
+impl<'d> Frame<'d, '_> {
+    pub(crate) fn acquire(&self, label: &'static str, size: [u32; 2]) -> Result<SharedTexture<'d>> {
+        let texture = crate::gpu::acquire_pooled(
+            &self.fx.pool,
+            Some(label),
+            [size[0].max(1), size[1].max(1)],
+            TextureFormat::Rgba16Float,
+            TextureKind::DirectInterpolated,
+            TextureFlags::COPY_SRC,
+            1,
+        )?;
         let mut stats = self.stats.borrow_mut();
         stats.pooled_textures_acquired += 1;
         // Rgba16Float: 8 bytes per pixel, matching pool accounting.
@@ -27,11 +26,11 @@ impl Frame<'_> {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn encode_post_pass(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        dst: &SharedTexture,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        dst: &SharedTexture<'d>,
         dst_size: [u32; 2],
-        src: &Texture,
-        aux: &Texture,
+        src: &Texture<'d>,
+        aux: &Texture<'d>,
         params: &[[f32; 4]],
         lut_data: &[[f32; 3]],
         mode: u32,
@@ -47,7 +46,7 @@ impl Frame<'_> {
         if raw.is_empty() {
             raw.resize(16, 0);
         }
-        self.fx.queue.write_buffer(&params_buf, 0, &raw)?;
+        self.fx.queue.write_buffer_sync(&params_buf, 0, &raw)?;
         let lut_buf =
             self.storage_buffer("ephekta-post-lut", (lut_data.len().max(1) * 16) as u64, 16)?;
         let mut raw = Vec::with_capacity(lut_data.len() * 16);
@@ -59,7 +58,7 @@ impl Frame<'_> {
         if raw.is_empty() {
             raw.resize(16, 0);
         }
-        self.fx.queue.write_buffer(&lut_buf, 0, &raw)?;
+        self.fx.queue.write_buffer_sync(&lut_buf, 0, &raw)?;
         let dst_id = dst
             .texture()
             .bindless_id(ResourceAccess::Write, 0)
@@ -71,8 +70,8 @@ impl Frame<'_> {
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("post aux"))?;
         self.note_pass();
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-post"));
-        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Post)?);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-post"));
+        let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Post)?);
         pass.set_bindings(
             &[
                 dst_id,
@@ -81,7 +80,7 @@ impl Frame<'_> {
                 Self::buffer_id(&params_buf, ResourceAccess::Read, "post params")?,
                 Self::buffer_id(&lut_buf, ResourceAccess::Read, "post lut")?,
             ],
-            &[
+            ngpu::api::encoder::PushWords::new([
                 dst_size[0],
                 dst_size[1],
                 src.width(),
@@ -89,17 +88,21 @@ impl Frame<'_> {
                 aux.width(),
                 aux.height(),
                 mode,
-            ],
+            ]),
         );
         pass.declare_uses(&[
-            ResourceUse::texture(dst.texture(), Access::WRITE),
-            ResourceUse::texture(src, Access::READ | Access::SAMPLED),
-            ResourceUse::texture(aux, Access::READ | Access::SAMPLED),
-            ResourceUse::buffer(&params_buf, Access::READ),
-            ResourceUse::buffer(&lut_buf, Access::READ),
+            ResourceUse::texture(dst.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(src, TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::texture(aux, TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::buffer(&params_buf, BufferUse::COMPUTE_STORAGE_READ),
+            ResourceUse::buffer(&lut_buf, BufferUse::COMPUTE_STORAGE_READ),
         ]);
         self.note_dispatch(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
-        pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(dst_size[0].div_ceil(16))?,
+            crate::gpu::workgroups(dst_size[1].div_ceil(16))?,
+            crate::gpu::workgroups(1)?,
+        );
         Ok(())
     }
 
@@ -118,13 +121,13 @@ impl Frame<'_> {
     )]
     pub(crate) fn apply_effect(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: SharedTexture,
-        effect: &Effect,
-    ) -> Result<SharedTexture> {
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: SharedTexture<'d>,
+        effect: &Effect<'d>,
+    ) -> Result<SharedTexture<'d>> {
         let size = [working.texture().width(), working.texture().height()];
         let mut simple =
-            |mode: u32, params: &[[f32; 4]], aux: Option<&Texture>, lut: &[[f32; 3]]| {
+            |mode: u32, params: &[[f32; 4]], aux: Option<&Texture<'d>>, lut: &[[f32; 3]]| {
                 let dst = self.acquire("ephekta-post", size)?;
                 self.encode_post_pass(
                     encoder,
@@ -245,7 +248,7 @@ impl Frame<'_> {
                 levels,
             } => {
                 let extract = simple(10, &[[*threshold, *knee, 0.0, 0.0]], None, &[])?;
-                let mut chain: Vec<(SharedTexture, [u32; 2])> = vec![(extract, size)];
+                let mut chain: Vec<(SharedTexture<'d>, [u32; 2])> = vec![(extract, size)];
                 let mut cur_size = size;
                 for _ in 0..*levels {
                     let next = [cur_size[0].div_ceil(2), cur_size[1].div_ceil(2)];

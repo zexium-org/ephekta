@@ -84,27 +84,26 @@ pub use warp::{BorderMode, Interpolation};
 
 use std::time::Duration;
 
-use ngpu::api::{
-    Access, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse, Texture, TextureDesc,
-    TextureFlags, TextureFormat, TextureKind,
-};
+use crate::gpu::Texture;
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess, TextureFlags, TextureFormat, TextureKind};
 
 use crate::{Ephekta, Error, PipelineKind, Result};
 
 /// A single-channel gray image on the GPU (`R32Float`).
 #[derive(Clone)]
-pub struct GrayImage {
-    texture: Texture,
+pub struct GrayImage<'d> {
+    texture: Texture<'d>,
 }
 
-impl GrayImage {
+impl<'d> GrayImage<'d> {
     /// Wrap an existing texture. It must be `R32Float`; other
     /// formats are rejected so later kernels can rely on `.r`.
     ///
     /// # Errors
     ///
     /// The texture format is not `R32Float`.
-    pub fn from_texture(texture: Texture) -> Result<Self> {
+    pub fn from_texture(texture: Texture<'d>) -> Result<Self> {
         if texture.format() != TextureFormat::R32Float {
             return Err(Error::InvalidOutputTarget(
                 "gray image texture must be R32Float",
@@ -119,7 +118,7 @@ impl GrayImage {
     }
 
     #[must_use]
-    pub const fn texture(&self) -> &Texture {
+    pub const fn texture(&self) -> &Texture<'d> {
         &self.texture
     }
 
@@ -131,16 +130,16 @@ impl GrayImage {
     /// # Errors
     ///
     /// Missing bindless id, submit, or readback failure.
-    pub fn read_pixels(&self, fx: &Ephekta) -> Result<Vec<f32>> {
+    pub fn read_pixels(&self, fx: &Ephekta<'d>) -> Result<Vec<f32>> {
         let [w, h] = self.size();
         let bytes = u64::from(w) * u64::from(h) * 16;
-        let staging = fx.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-readback"),
-            size: bytes.max(16),
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let staging = crate::gpu::create_buffer(
+            &fx.device,
+            Some("ephekta-cv-readback"),
+            bytes.max(16),
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         let source_id = self
             .texture
             .bindless_id(ResourceAccess::Read, 0)
@@ -148,18 +147,23 @@ impl GrayImage {
         let output_id = staging
             .bindless_id(ResourceAccess::Write)
             .ok_or(Error::MissingBindlessId("staging"))?;
-        let mut encoder = fx
-            .device
-            .create_command_encoder(Some("ephekta-cv-readback"));
+        let mut encoder = crate::gpu::encoder(&fx.device, Some("ephekta-cv-readback"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-readback"));
-            pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
-            pass.set_bindings(&[source_id, output_id], &[w, h]);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-readback"));
+            let mut pass = pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
+            pass.set_bindings(
+                &[source_id, output_id],
+                ngpu::api::encoder::PushWords::new([w, h]),
+            );
             pass.declare_uses(&[
-                ResourceUse::texture(&self.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&staging, Access::WRITE),
+                ResourceUse::texture(&self.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&staging, BufferUse::COMPUTE_STORAGE_WRITE),
             ]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         let index = fx.queue.submit([encoder.finish()?])?;
         fx.queue.wait_timeout(index, Duration::from_secs(30))?;
@@ -176,7 +180,7 @@ impl GrayImage {
     }
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Convert a color texture to gray with BT.601 luma weights
     /// (`0.299 R + 0.587 G + 0.114 B`), matching kornia-imgproc.
     /// The input is read as-is: no color-space conversion is
@@ -188,7 +192,7 @@ impl Ephekta {
     ///
     /// Missing bindless id, texture creation, pipeline, or submit
     /// failure.
-    pub fn cv_gray(&self, src: &Texture) -> Result<GrayImage> {
+    pub fn cv_gray(&self, src: &Texture<'d>) -> Result<GrayImage<'d>> {
         self.cv_dispatch(src, [src.width(), src.height()], 0, 0.0, 0)
     }
 
@@ -200,7 +204,7 @@ impl Ephekta {
     ///
     /// `size` contains zero, or dispatch failure as
     /// [`Self::cv_gray`].
-    pub fn cv_resize_gray(&self, src: &GrayImage, size: [u32; 2]) -> Result<GrayImage> {
+    pub fn cv_resize_gray(&self, src: &GrayImage<'d>, size: [u32; 2]) -> Result<GrayImage<'d>> {
         self.cv_dispatch(&src.texture, size, 1, 0.0, 0)
     }
 
@@ -211,7 +215,7 @@ impl Ephekta {
     /// # Errors
     ///
     /// Dispatch failure as [`Self::cv_gray`].
-    pub fn cv_pyr_down(&self, src: &GrayImage) -> Result<GrayImage> {
+    pub fn cv_pyr_down(&self, src: &GrayImage<'d>) -> Result<GrayImage<'d>> {
         let [w, h] = src.size();
         self.cv_dispatch(&src.texture, [w.div_ceil(2), h.div_ceil(2)], 2, 0.0, 0)
     }
@@ -224,7 +228,11 @@ impl Ephekta {
     /// # Errors
     ///
     /// Dispatch failure as [`Self::cv_gray`].
-    pub fn cv_gaussian_pyramid(&self, src: &GrayImage, levels: u32) -> Result<Vec<GrayImage>> {
+    pub fn cv_gaussian_pyramid(
+        &self,
+        src: &GrayImage<'d>,
+        levels: u32,
+    ) -> Result<Vec<GrayImage<'d>>> {
         let mut pyramid = Vec::new();
         if levels == 0 {
             return Ok(pyramid);
@@ -257,10 +265,10 @@ impl Ephekta {
     /// failure as [`Self::cv_gray`] otherwise.
     pub fn cv_fast_response(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         threshold: f32,
         arc_length: u32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if !threshold.is_finite() || threshold <= 0.0 {
             return Err(Error::InvalidCv("FAST threshold must be positive"));
         }
@@ -280,7 +288,7 @@ impl Ephekta {
     ///
     /// [`Error::InvalidCv`] for a non-finite `k`; dispatch
     /// failure as [`Self::cv_gray`] otherwise.
-    pub fn cv_harris_response(&self, src: &GrayImage, k: f32) -> Result<GrayImage> {
+    pub fn cv_harris_response(&self, src: &GrayImage<'d>, k: f32) -> Result<GrayImage<'d>> {
         if !k.is_finite() {
             return Err(Error::InvalidCv("Harris k must be finite"));
         }
@@ -289,24 +297,24 @@ impl Ephekta {
 
     fn cv_dispatch(
         &self,
-        src: &Texture,
+        src: &Texture<'d>,
         size: [u32; 2],
         mode: u32,
         param: f32,
         aux: u32,
-    ) -> Result<GrayImage> {
+    ) -> Result<GrayImage<'d>> {
         if size[0] == 0 || size[1] == 0 {
             return Err(Error::InvalidSize(size));
         }
-        let dst = self.device.create_texture(&TextureDesc {
-            label: Some("ephekta-cv-gray"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::R32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })?;
+        let dst = crate::gpu::create_texture(
+            &self.device,
+            Some("ephekta-cv-gray"),
+            [size[0], size[1]],
+            TextureFormat::R32Float,
+            TextureKind::DirectInterpolated,
+            TextureFlags::COPY_SRC,
+            1,
+        )?;
         let dst_id = dst
             .bindless_id(ResourceAccess::Write, 0)
             .ok_or(Error::MissingBindlessId("cv dst"))?;
@@ -314,13 +322,13 @@ impl Ephekta {
             .bindless_id(ResourceAccess::Read, 0)
             .ok_or(Error::MissingBindlessId("cv src"))?;
         let pipeline = self.pipelines.get(PipelineKind::Cv)?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[dst_id, src_id],
-                &[
+                ngpu::api::encoder::PushWords::new([
                     size[0],
                     size[1],
                     src.width(),
@@ -328,15 +336,19 @@ impl Ephekta {
                     mode,
                     param.to_bits(),
                     aux,
-                ],
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&dst, Access::WRITE),
-                ResourceUse::texture(src, Access::READ | Access::SAMPLED),
+                ResourceUse::texture(&dst, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(src, TextureUse::COMPUTE_SAMPLED_READ),
             ]);
-            pass.dispatch_workgroups(size[0].div_ceil(16), size[1].div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(size[0].div_ceil(16))?,
+                crate::gpu::workgroups(size[1].div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(GrayImage { texture: dst })
     }
 }

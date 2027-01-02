@@ -6,32 +6,33 @@
 
 use ephekta::Ephekta;
 use ephekta::cv::{Connectivity, GrayImage, reference};
-use ephekta::ngpu::api::{
-    Device, Queue, TextureDataLayout, TextureDesc, TextureFlags, TextureFormat, TextureKind,
-};
+use ephekta::ngpu::api::device::{Device, Queue};
+use ephekta::ngpu::api::resource::{TextureDataLayout, TextureFlags, TextureFormat, TextureKind};
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
+#[path = "common/texture.rs"]
+mod common_texture;
+use common_texture::create_texture;
 
-fn upload_gray(
-    fx: &Ephekta,
-    device: &Device,
-    queue: &Queue,
+fn upload_gray<'d>(
+    fx: &Ephekta<'d>,
+    device: &Device<'d>,
+    queue: &Queue<'d>,
     size: [u32; 2],
     gray: &[f32],
-) -> GrayImage {
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-cv-region-test"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+) -> GrayImage<'d> {
+    let texture = create_texture(
+        device,
+        Some("ephekta-cv-region-test"),
+        [size[0], size[1]],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::with_capacity(gray.len() * 16);
     for v in gray {
         for channel in [*v, *v, *v, 1.0] {
@@ -39,7 +40,7 @@ fn upload_gray(
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {
@@ -118,75 +119,77 @@ fn reference_region_known_values() {
 
 #[test]
 fn integral_and_distance_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    for size in [[64, 48], [67, 43], [1, 1], [1, 17], [17, 1]] {
-        // Quarter levels: gray conversion of (v, v, v) is
-        // v up to rounding, absorbed by the tolerance.
-        let gray: Vec<f32> = (0..size[0] * size[1])
-            .map(|i: u32| {
-                #[expect(clippy::cast_precision_loss, reason = "level 0..5 fits f32")]
-                let level = ((i.wrapping_mul(37).wrapping_add(i / 7 * 101)) % 5) as f32;
-                level * 0.25
-            })
-            .collect();
-        let image = upload_gray(&fx, &device, &queue, size, &gray);
-        let table = fx.cv_integral_image(&image).expect("integral");
-        assert_close(
-            &table.read_pixels(&fx).expect("readback"),
-            &reference::integral_image(&gray, size),
-            1e-3,
-        );
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        for size in [[64, 48], [67, 43], [1, 1], [1, 17], [17, 1]] {
+            // Quarter levels: gray conversion of (v, v, v) is
+            // v up to rounding, absorbed by the tolerance.
+            let gray: Vec<f32> = (0..size[0] * size[1])
+                .map(|i: u32| {
+                    #[expect(clippy::cast_precision_loss, reason = "level 0..5 fits f32")]
+                    let level = ((i.wrapping_mul(37).wrapping_add(i / 7 * 101)) % 5) as f32;
+                    level * 0.25
+                })
+                .collect();
+            let image = upload_gray(&fx, &device, &queue, size, &gray);
+            let table = fx.cv_integral_image(&image).expect("integral");
+            assert_close(
+                &table.read_pixels(&fx).expect("readback"),
+                &reference::integral_image(&gray, size),
+                1e-3,
+            );
 
-        let binary = binary_pattern([size[0].max(40), size[1].max(24)]);
-        let binary_size = [size[0].max(40), size[1].max(24)];
-        let image = upload_gray(&fx, &device, &queue, binary_size, &binary);
-        let dist = fx.cv_distance_transform(&image).expect("distance");
-        assert_close(
-            &dist.read_pixels(&fx).expect("readback"),
-            &reference::distance_transform(&binary, binary_size),
-            1e-3,
-        );
-    }
+            let binary = binary_pattern([size[0].max(40), size[1].max(24)]);
+            let binary_size = [size[0].max(40), size[1].max(24)];
+            let image = upload_gray(&fx, &device, &queue, binary_size, &binary);
+            let dist = fx.cv_distance_transform(&image).expect("distance");
+            assert_close(
+                &dist.read_pixels(&fx).expect("readback"),
+                &reference::distance_transform(&binary, binary_size),
+                1e-3,
+            );
+        }
 
-    // No foreground: 1e10 everywhere. All foreground: 0.
-    for (value, expected) in [(0.0f32, 1e10f32), (1.0, 0.0)] {
-        let gray = vec![value; 8 * 6];
-        let image = upload_gray(&fx, &device, &queue, [8, 6], &gray);
-        let dist = fx.cv_distance_transform(&image).expect("distance");
-        let pixels = dist.read_pixels(&fx).expect("readback");
-        assert!(
-            pixels.iter().all(|v| (v - expected).abs() < 1.0),
-            "value {value}: {pixels:?}"
-        );
-    }
+        // No foreground: 1e10 everywhere. All foreground: 0.
+        for (value, expected) in [(0.0f32, 1e10f32), (1.0, 0.0)] {
+            let gray = vec![value; 8 * 6];
+            let image = upload_gray(&fx, &device, &queue, [8, 6], &gray);
+            let dist = fx.cv_distance_transform(&image).expect("distance");
+            let pixels = dist.read_pixels(&fx).expect("readback");
+            assert!(
+                pixels.iter().all(|v| (v - expected).abs() < 1.0),
+                "value {value}: {pixels:?}"
+            );
+        }
+    });
 }
 
 #[test]
 fn connected_components_match_reference() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    for size in [[40, 24], [67, 43], [16, 16]] {
-        let binary = binary_pattern(size);
-        let image = upload_gray(&fx, &device, &queue, size, &binary);
-        for connectivity in [Connectivity::Four, Connectivity::Eight] {
-            let actual = fx
-                .cv_connected_components(&image, connectivity)
-                .expect("components");
-            let expected = reference::connected_components(&binary, size, connectivity);
-            assert_eq!(actual.count, expected.count, "{size:?} {connectivity:?}");
-            assert_eq!(actual.labels, expected.labels, "{size:?} {connectivity:?}");
-            assert_eq!(actual.size, size);
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        for size in [[40, 24], [67, 43], [16, 16]] {
+            let binary = binary_pattern(size);
+            let image = upload_gray(&fx, &device, &queue, size, &binary);
+            for connectivity in [Connectivity::Four, Connectivity::Eight] {
+                let actual = fx
+                    .cv_connected_components(&image, connectivity)
+                    .expect("components");
+                let expected = reference::connected_components(&binary, size, connectivity);
+                assert_eq!(actual.count, expected.count, "{size:?} {connectivity:?}");
+                assert_eq!(actual.labels, expected.labels, "{size:?} {connectivity:?}");
+                assert_eq!(actual.size, size);
+            }
         }
-    }
 
-    // Empty and full images.
-    for (value, count) in [(0.0f32, 0u32), (1.0, 1)] {
-        let gray = vec![value; 8 * 6];
-        let image = upload_gray(&fx, &device, &queue, [8, 6], &gray);
-        let actual = fx
-            .cv_connected_components(&image, Connectivity::Four)
-            .expect("components");
-        assert_eq!(actual.count, count);
-    }
+        // Empty and full images.
+        for (value, count) in [(0.0f32, 0u32), (1.0, 1)] {
+            let gray = vec![value; 8 * 6];
+            let image = upload_gray(&fx, &device, &queue, [8, 6], &gray);
+            let actual = fx
+                .cv_connected_components(&image, Connectivity::Four)
+                .expect("components");
+            assert_eq!(actual.count, count);
+        }
+    });
 }

@@ -1,21 +1,17 @@
-//! Every ephekta compute shader must compile under the canonical
-//! `cs_main` entry point ngpu pipelines request. This runs without a
-//! GPU so a broken shader fails here instead of in the GPU tests.
+//! Every ephekta compute shader must compile and form a pipeline
+//! under the canonical `cs_main` entry point ngpu pipelines request.
+//!
+//! ngpu's Slang compiler is no longer public API, so compilation is
+//! exercised through pipeline creation on a real adapter (skipped
+//! when none exists, unless `EPHEKTA_REQUIRE_GPU` is set). That
+//! compiles for the adapter's target only; the other targets are
+//! covered by the GPU tests on those backends. The Apple
+//! Paravirtual device is not skipped here: shader compilation is
+//! CPU work and does not touch its unreliable texture accesses.
 
-use std::path::PathBuf;
-
-use ephekta::ngpu::api::slang::{ShaderTarget, SlangCompiler, SlangStage};
-use ephekta::ngpu::api::{OptimizationLevel, ShaderLibrary};
-
-fn ngpu_std_search_path() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ephekta-ngpu-std-{}", std::process::id()));
-    for (name, source) in ShaderLibrary::ngpu_std().modules() {
-        let path = dir.join(format!("{name}.slang"));
-        std::fs::create_dir_all(path.parent().expect("module parent")).expect("create dir");
-        std::fs::write(&path, source).expect("write ngpu_std module");
-    }
-    dir
-}
+use ephekta::ngpu::api::device::{AdapterRequestDesc, Device, Instance, RuntimeDesc};
+use ephekta::ngpu::api::pipeline::ComputePipelineDesc;
+use ephekta::ngpu::api::shader::{ComputeStage, ShaderDesc};
 
 fn shaders() -> Vec<(&'static str, String)> {
     let geom_common = include_str!("../src/shader/geom_common.slang");
@@ -161,41 +157,50 @@ fn cv_shaders() -> Vec<(&'static str, String)> {
 
 #[test]
 fn all_shaders_compile_as_cs_main() {
-    let Ok(compiler) = SlangCompiler::new() else {
-        eprintln!("skip: Slang compiler unavailable");
-        return;
-    };
-    let dir = ngpu_std_search_path();
-    let path = dir.to_string_lossy().into_owned();
-    for (name, source) in shaders().into_iter().chain(cv_shaders()) {
-        // ngpu defines NGPU_RAY_QUERY when the adapter reports ray-query
-        // support; the RT shade shader only compiles with it.
-        let defines: &[(&str, &str)] = if name == "light_shade_rt" {
-            &[("NGPU_RAY_QUERY", "1")]
-        } else {
-            &[]
-        };
-        for target in [ShaderTarget::Spirv, ShaderTarget::Metal, ShaderTarget::Dxil] {
-            let result = compiler.compile_bindless_with_reflection_and_defines(
-                &source,
-                target,
-                &[("cs_main", SlangStage::Compute)],
-                &[&path],
-                defines,
-                &[],
-                OptimizationLevel::Default,
-            );
-            if let Err(error) = result {
-                // DXIL needs the DXC downstream compiler, which ngpu only
-                // embeds on Windows; other targets must always compile.
-                let message = format!("{error:?}");
-                assert!(
-                    target == ShaderTarget::Dxil
-                        && (message.contains("failed to load downstream compiler")
-                            || message.contains("pass-through compiler not found")),
-                    "{name} {target:?}: {message}"
-                );
+    let require = std::env::var_os("EPHEKTA_REQUIRE_GPU").is_some();
+    let attempt = (|| {
+        let instance = Instance::new()?;
+        let adapter = instance.request_adapter(&AdapterRequestDesc::default())?;
+        eprintln!("adapter: {:?}", adapter.get_info());
+        let runtime = adapter.request_runtime(&RuntimeDesc::default())?;
+        Device::with(runtime, |device, _queue| {
+            for (name, source) in shaders().into_iter().chain(cv_shaders()) {
+                let shader = device
+                    .create_shader_as::<ComputeStage>(&ShaderDesc {
+                        label: Some(name),
+                        source: &source,
+                        gpu_types: &[],
+                    })
+                    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+                let desc = ComputePipelineDesc {
+                    label: Some(name),
+                    shader: &shader,
+                };
+                // The RT shade shader needs the ray-query proof. On an
+                // adapter without ray query it cannot form a pipeline;
+                // shader compilation above still ran.
+                let pipeline = if name == "light_shade_rt" {
+                    match device.capability_ray_query() {
+                        Some(proof) => device
+                            .create_compute_pipeline::<
+                                ephekta::ngpu::api::pipeline::AnySignature,
+                                _,
+                            >(proof, None, &desc),
+                        None => continue,
+                    }
+                } else {
+                    device.create_compute_pipeline::<ephekta::ngpu::api::pipeline::AnySignature, _>(
+                        (),
+                        None,
+                        &desc,
+                    )
+                };
+                pipeline.unwrap_or_else(|error| panic!("{name}: {error:?}"));
             }
-        }
+        })
+    })();
+    if let Err(error) = attempt {
+        assert!(!require, "no GPU: {error:?}");
+        eprintln!("skip: no GPU: {error:?}");
     }
 }
