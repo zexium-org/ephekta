@@ -2,7 +2,7 @@ use crate::{
     ColorMeta, Error, HdrMetadata, Matrix, Output, Result, ToneMap, Transfer, VideoFormat,
     WorkingSpace,
 };
-use ngpu::api::TextureFormat;
+use ngpu::api::resource::TextureFormat;
 
 /// Description of one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]

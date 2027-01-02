@@ -2,7 +2,7 @@
 //! All effects run in the linear working space, after compositing and
 //! geometry, before output conversion.
 
-use ngpu::api::Texture;
+use crate::gpu::Texture;
 
 use crate::{Error, Result};
 
@@ -10,7 +10,7 @@ use crate::{Error, Result};
 /// in recording order.
 #[derive(Clone)]
 #[non_exhaustive]
-pub enum Effect {
+pub enum Effect<'d> {
     /// Dual-filter bloom: soft-knee threshold extract, tent downsample
     /// chain, tent upsample accumulation, additive composite.
     /// `levels` is the downsample depth (1..=8), clamped to the frame.
@@ -39,7 +39,7 @@ pub enum Effect {
     ChromaticAberration { amount: f32 },
     /// UV displacement by a map texture (RG = signed offset, 0.5 = zero),
     /// `scale` in pixels.
-    Displacement { map: Texture, scale: f32 },
+    Displacement { map: Texture<'d>, scale: f32 },
     /// Lift / gamma / gain color wheels plus saturation.
     /// Identity: lift 0, gamma 1, gain 1, saturation 1.
     Grade {
@@ -70,7 +70,7 @@ pub enum Effect {
     /// `aperture * |depth - focus| / max(depth, eps)`, clamped to
     /// `max_radius`. In-focus pixels are unchanged.
     DepthOfField {
-        depth: Texture,
+        depth: Texture<'d>,
         focus_depth: f32,
         aperture: f32,
         max_radius: f32,
@@ -80,7 +80,7 @@ pub enum Effect {
     /// (RG channels, pixels per frame) over `shutter` of a frame
     /// (1.0 = full-frame exposure), `samples` taps.
     MotionBlur {
-        velocity: Texture,
+        velocity: Texture<'d>,
         shutter: f32,
         samples: u32,
     },
@@ -90,7 +90,7 @@ fn finite(values: &[f32]) -> bool {
     values.iter().all(|v| v.is_finite())
 }
 
-impl Effect {
+impl Effect<'_> {
     /// # Errors
     ///
     /// Non-finite or out-of-range parameters.

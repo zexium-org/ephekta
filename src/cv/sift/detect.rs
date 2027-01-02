@@ -13,11 +13,11 @@ use super::{
 use crate::cv::GrayImage;
 use crate::{Ephekta, Error, Result};
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Refined extrema of one `DoG` layer of one octave.
     pub(super) fn sift_extrema(
         &self,
-        planes: &SiftOctave,
+        planes: &SiftOctave<'d>,
         octave: u32,
         layer: u32,
         params: &SiftParams,
@@ -27,7 +27,7 @@ impl Ephekta {
         if w <= 2 * super::IMG_BORDER || h <= 2 * super::IMG_BORDER {
             return Ok(Vec::new());
         }
-        let dog = |index: i64| -> Result<&GrayImage> {
+        let dog = |index: i64| -> Result<&GrayImage<'d>> {
             let clamped = index.clamp(0, i64::from(params.layers) + 1);
             planes
                 .dog
@@ -60,11 +60,9 @@ impl Ephekta {
             params.edge_threshold,
             params.layers as f32,
         ];
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-sift-clear"));
-        encoder.clear_buffer(&counter, 0, None);
-        self.queue.submit([encoder.finish()?])?;
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-sift-clear"));
+        crate::gpu::clear_buffer(&mut encoder, &counter)?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         self.sift_pass(
             &dst,
             &five,
@@ -114,7 +112,7 @@ impl Ephekta {
     )]
     pub(super) fn sift_describe(
         &self,
-        pyramid: &SiftPyramid,
+        pyramid: &SiftPyramid<'d>,
         candidates: &[Candidate],
         params: &SiftParams,
     ) -> Result<SiftFeatures> {
@@ -153,7 +151,7 @@ impl Ephekta {
                     raw.extend_from_slice(&value.to_le_bytes());
                 }
             }
-            self.queue.write_buffer(&points, 0, &raw)?;
+            self.queue.write_buffer_sync(&points, 0, &raw)?;
             let slots = count * MAX_ORIENTATIONS;
             let desc = self.sift_buffer("ephekta-cv-sift-desc", slots * 33)?;
             let counter = self.sift_dummy_counter()?;

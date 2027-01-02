@@ -14,7 +14,8 @@
 
 use std::time::Duration;
 
-use ngpu::api::{Access, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use super::{GrayImage, reference};
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -69,7 +70,7 @@ impl DetectParams {
 /// 262144 points is a 4 MiB buffer and a bounded readback.
 const MIN_CANDIDATES: u32 = 1 << 18;
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Detect points in a response map (from
     /// [`Self::cv_fast_response`] or [`Self::cv_harris_response`],
     /// or any gray image treated as a response): GPU
@@ -92,9 +93,13 @@ impl Ephekta {
     /// raise the threshold or the radius instead of receiving a
     /// silently partial set. Missing bindless id, buffer
     /// creation, pipeline, submit, or readback failure otherwise.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dispatch plus readback; splitting would scatter the flow"
+    )]
     pub fn cv_detect_points(
         &self,
-        response: &GrayImage,
+        response: &GrayImage<'d>,
         params: &DetectParams,
     ) -> Result<Vec<KeyPoint>> {
         if !params.threshold.is_finite() {
@@ -112,20 +117,20 @@ impl Ephekta {
             .max(MIN_CANDIDATES)
             .min(w.saturating_mul(h))
             .max(1);
-        let points = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-points"),
-            size: u64::from(capacity) * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
-        let counter = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-counter"),
-            size: 4,
-            kind: BufferKind::Scattered,
-            element_stride: Some(4),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let points = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-points"),
+            u64::from(capacity) * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
+        let counter = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-counter"),
+            4,
+            4,
+            BufferUsage::COPY_SRC,
+        )?;
         let src_id = response
             .texture
             .bindless_id(ResourceAccess::Read, 0)
@@ -137,21 +142,31 @@ impl Ephekta {
             .bindless_id(ResourceAccess::ReadWrite)
             .ok_or(Error::MissingBindlessId("cv counter"))?;
         let pipeline = self.pipelines.get(PipelineKind::CvNms)?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-nms"));
-        encoder.clear_buffer(&counter, 0, None);
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-nms"));
+        crate::gpu::clear_buffer(&mut encoder, &counter)?;
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-nms"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-nms"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[src_id, points_id, counter_id],
-                &[w, h, params.threshold.to_bits(), params.radius, capacity],
+                ngpu::api::encoder::PushWords::new([
+                    w,
+                    h,
+                    params.threshold.to_bits(),
+                    params.radius,
+                    capacity,
+                ]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&response.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&points, Access::WRITE),
-                ResourceUse::buffer(&counter, Access::READ | Access::WRITE),
+                ResourceUse::texture(&response.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&points, BufferUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&counter, BufferUse::COMPUTE_STORAGE_WRITE),
             ]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         let index = self.queue.submit([encoder.finish()?])?;
         self.queue.wait_timeout(index, Duration::from_secs(30))?;

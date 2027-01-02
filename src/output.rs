@@ -1,28 +1,28 @@
+use crate::gpu::Texture;
 use crate::{
     ColorMeta, Ephekta, Error, FrameStats, HdrMetadata, PipelineKind, Result, SharedTexture,
     SubmissionIndex, VideoFormat, planar_plane_layout,
 };
-use ngpu::api::{
-    Access, BufferDesc, BufferFlags, BufferKind, Maintain, ResourceAccess, ResourceUse, Texture,
-    TextureFormat, TextureKind,
-};
+use ngpu::api::device::Maintain;
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess, TextureFormat, TextureKind};
 use std::time::Duration;
 
 /// Internal result of [`crate::Frame::finish_impl`]: the pooled output
 /// texture is present only for [`crate::Frame::finish`]; a caller-owned
 /// target stays with the caller.
-pub struct Finished {
-    pub(crate) texture: Option<SharedTexture>,
+pub struct Finished<'d> {
+    pub(crate) texture: Option<SharedTexture<'d>>,
     pub(crate) size: [u32; 2],
     pub(crate) meta: ColorMeta,
-    pub(crate) fence: SubmissionIndex,
+    pub(crate) fence: SubmissionIndex<'d>,
     pub(crate) stats: FrameStats,
 }
 
 /// Reject output targets the output pass cannot write correctly.
 /// Checked before encoding so a bad target costs no GPU work and
 /// leaves temporal history untouched.
-pub fn validate_output_target(target: &Texture, size: [u32; 2]) -> Result<()> {
+pub fn validate_output_target(target: &Texture<'_>, size: [u32; 2]) -> Result<()> {
     if [target.width(), target.height()] != size {
         return Err(Error::InvalidOutputTarget(
             "size does not match the finished frame size",
@@ -80,7 +80,7 @@ pub const fn validate_planar_size(size: [u32; 2]) -> Result<()> {
 /// Checked before encoding, like [`validate_output_target`].
 pub fn validate_planar_planes(
     format: VideoFormat,
-    planes: &[Texture],
+    planes: &[Texture<'_>],
     size: [u32; 2],
 ) -> Result<()> {
     validate_planar_size(size)?;
@@ -129,13 +129,13 @@ pub fn validate_planar_planes(
 /// caller; this carries its color metadata and completion fence.
 /// GPU work may still be in flight: see [`crate::TargetFrame::fence`].
 #[derive(Debug, Clone, Copy)]
-pub struct TargetFrame {
+pub struct TargetFrame<'d> {
     pub(crate) meta: ColorMeta,
-    pub(crate) fence: SubmissionIndex,
+    pub(crate) fence: SubmissionIndex<'d>,
     pub(crate) stats: FrameStats,
 }
 
-impl TargetFrame {
+impl<'d> TargetFrame<'d> {
     /// Color metadata of the finished frame in the target texture.
     #[must_use]
     pub const fn meta(&self) -> ColorMeta {
@@ -153,8 +153,7 @@ impl TargetFrame {
     /// Later submissions on the same queue are ordered after it; wait
     /// on it before use from another queue, device, or external
     /// consumer (present, encoder).
-    #[must_use]
-    pub const fn fence(&self) -> SubmissionIndex {
+    pub const fn fence(&self) -> SubmissionIndex<'d> {
         self.fence
     }
 
@@ -166,7 +165,7 @@ impl TargetFrame {
 
     /// Whether this frame's GPU work has completed. Never blocks.
     #[must_use]
-    pub fn is_complete(&self, fx: &Ephekta) -> bool {
+    pub fn is_complete(&self, fx: &Ephekta<'d>) -> bool {
         fx.is_complete(self.fence)
     }
 
@@ -176,7 +175,7 @@ impl TargetFrame {
     /// # Errors
     ///
     /// Timeout or device loss while waiting.
-    pub fn wait_timeout(&self, fx: &Ephekta, timeout: Duration) -> Result<()> {
+    pub fn wait_timeout(&self, fx: &Ephekta<'d>, timeout: Duration) -> Result<()> {
         fx.wait_fence(self.fence, timeout)
     }
 
@@ -185,7 +184,7 @@ impl TargetFrame {
     /// # Errors
     ///
     /// Device loss while waiting.
-    pub fn wait(&self, fx: &Ephekta) -> Result<()> {
+    pub fn wait(&self, fx: &Ephekta<'d>) -> Result<()> {
         Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
     }
 }
@@ -195,20 +194,20 @@ impl TargetFrame {
 /// Returned by [`crate::Frame::finish_planar`]. The plane textures are
 /// owned by this value (not pooled). GPU work may still be in
 /// flight: see [`crate::PlanarOutputFrame::fence`].
-pub struct PlanarOutputFrame {
-    pub(crate) planes: Vec<Texture>,
+pub struct PlanarOutputFrame<'d> {
+    pub(crate) planes: Vec<Texture<'d>>,
     pub(crate) format: VideoFormat,
     pub(crate) size: [u32; 2],
     pub(crate) meta: ColorMeta,
-    pub(crate) fence: SubmissionIndex,
+    pub(crate) fence: SubmissionIndex<'d>,
     pub(crate) stats: FrameStats,
 }
 
-impl PlanarOutputFrame {
+impl<'d> PlanarOutputFrame<'d> {
     /// Plane textures in ngpu video layout order (NV12: Y, UV;
     /// YUV420P: Y, U, V; P010: Y, UV packed bytes).
     #[must_use]
-    pub fn planes(&self) -> &[Texture] {
+    pub fn planes(&self) -> &[Texture<'d>] {
         &self.planes
     }
 
@@ -240,8 +239,7 @@ impl PlanarOutputFrame {
     /// Later submissions on the same queue are ordered after it; wait
     /// on it before use from another queue, device, or external
     /// consumer (encoder).
-    #[must_use]
-    pub const fn fence(&self) -> SubmissionIndex {
+    pub const fn fence(&self) -> SubmissionIndex<'d> {
         self.fence
     }
 
@@ -253,7 +251,7 @@ impl PlanarOutputFrame {
 
     /// Whether this frame's GPU work has completed. Never blocks.
     #[must_use]
-    pub fn is_complete(&self, fx: &Ephekta) -> bool {
+    pub fn is_complete(&self, fx: &Ephekta<'d>) -> bool {
         fx.is_complete(self.fence)
     }
 
@@ -263,7 +261,7 @@ impl PlanarOutputFrame {
     /// # Errors
     ///
     /// Timeout or device loss while waiting.
-    pub fn wait_timeout(&self, fx: &Ephekta, timeout: Duration) -> Result<()> {
+    pub fn wait_timeout(&self, fx: &Ephekta<'d>, timeout: Duration) -> Result<()> {
         fx.wait_fence(self.fence, timeout)
     }
 
@@ -272,7 +270,7 @@ impl PlanarOutputFrame {
     /// # Errors
     ///
     /// Device loss while waiting.
-    pub fn wait(&self, fx: &Ephekta) -> Result<()> {
+    pub fn wait(&self, fx: &Ephekta<'d>) -> Result<()> {
         Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
     }
 
@@ -287,7 +285,7 @@ impl PlanarOutputFrame {
     /// Missing bindless id, submit, or readback failure; on first
     /// readback, readback shader compilation failure (pipelines
     /// are lazy; see [`crate::PipelineCache`]).
-    pub fn read_planes(&self, fx: &Ephekta) -> Result<Vec<Vec<u8>>> {
+    pub fn read_planes(&self, fx: &Ephekta<'d>) -> Result<Vec<Vec<u8>>> {
         let mut out = Vec::with_capacity(self.planes.len());
         for plane in &self.planes {
             out.push(read_plane_bytes(fx, plane)?);
@@ -298,7 +296,7 @@ impl PlanarOutputFrame {
 
 /// Read one plane texture back as tightly packed bytes through the
 /// float readback pass, converting unorm channels back to bytes.
-pub fn read_plane_bytes(fx: &Ephekta, plane: &Texture) -> Result<Vec<u8>> {
+pub fn read_plane_bytes<'d>(fx: &Ephekta<'d>, plane: &Texture<'d>) -> Result<Vec<u8>> {
     let [w, h] = [plane.width(), plane.height()];
     let channels = match plane.format() {
         TextureFormat::R8Unorm => 1usize,
@@ -311,31 +309,36 @@ pub fn read_plane_bytes(fx: &Ephekta, plane: &Texture) -> Result<Vec<u8>> {
         }
     };
     let bytes = u64::from(w) * u64::from(h) * 16;
-    let staging = fx.device.create_buffer(&BufferDesc {
-        label: Some("ephekta-planar-readback"),
-        size: bytes.max(16),
-        kind: BufferKind::Scattered,
-        element_stride: Some(16),
-        flags: BufferFlags::COPY_SRC,
-    })?;
+    let staging = crate::gpu::create_buffer(
+        &fx.device,
+        Some("ephekta-planar-readback"),
+        bytes.max(16),
+        16,
+        BufferUsage::COPY_SRC,
+    )?;
     let source_id = plane
         .bindless_id(ResourceAccess::Read, 0)
         .ok_or(Error::MissingBindlessId("planar plane"))?;
     let output_id = staging
         .bindless_id(ResourceAccess::Write)
         .ok_or(Error::MissingBindlessId("staging"))?;
-    let mut encoder = fx
-        .device
-        .create_command_encoder(Some("ephekta-planar-readback"));
+    let mut encoder = crate::gpu::encoder(&fx.device, Some("ephekta-planar-readback"));
     {
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-planar-readback"));
-        pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
-        pass.set_bindings(&[source_id, output_id], &[w, h]);
+        let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-planar-readback"));
+        let mut pass = pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
+        pass.set_bindings(
+            &[source_id, output_id],
+            ngpu::api::encoder::PushWords::new([w, h]),
+        );
         pass.declare_uses(&[
-            ResourceUse::texture(plane, Access::READ | Access::SAMPLED),
-            ResourceUse::buffer(&staging, Access::WRITE),
+            ResourceUse::texture(plane, TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::buffer(&staging, BufferUse::COMPUTE_STORAGE_WRITE),
         ]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(w.div_ceil(16))?,
+            crate::gpu::workgroups(h.div_ceil(16))?,
+            crate::gpu::workgroups(1)?,
+        );
     }
     let index = fx.queue.submit([encoder.finish()?])?;
     fx.queue.wait_timeout(index, Duration::from_secs(30))?;
@@ -357,17 +360,17 @@ pub fn read_plane_bytes(fx: &Ephekta, plane: &Texture) -> Result<Vec<u8>> {
 /// Finished frame. The texture is pooled; dropping returns it.
 /// Do not retain cloned references to it (contents change on reuse).
 /// GPU work may still be in flight: see [`crate::OutputFrame::fence`].
-pub struct OutputFrame {
-    pub(crate) texture: SharedTexture,
+pub struct OutputFrame<'d> {
+    pub(crate) texture: SharedTexture<'d>,
     pub(crate) size: [u32; 2],
     pub(crate) meta: ColorMeta,
-    pub(crate) fence: SubmissionIndex,
+    pub(crate) fence: SubmissionIndex<'d>,
     pub(crate) stats: FrameStats,
 }
 
-impl OutputFrame {
+impl<'d> OutputFrame<'d> {
     #[must_use]
-    pub fn texture(&self) -> &Texture {
+    pub fn texture(&self) -> &Texture<'d> {
         self.texture.texture()
     }
 
@@ -375,8 +378,7 @@ impl OutputFrame {
     /// Later submissions on the same queue are ordered after it; wait
     /// on it before use from another queue, device, or external
     /// consumer (present, encoder).
-    #[must_use]
-    pub const fn fence(&self) -> SubmissionIndex {
+    pub const fn fence(&self) -> SubmissionIndex<'d> {
         self.fence
     }
 
@@ -388,7 +390,7 @@ impl OutputFrame {
 
     /// Whether this frame's GPU work has completed. Never blocks.
     #[must_use]
-    pub fn is_complete(&self, fx: &Ephekta) -> bool {
+    pub fn is_complete(&self, fx: &Ephekta<'d>) -> bool {
         fx.is_complete(self.fence)
     }
 
@@ -398,7 +400,7 @@ impl OutputFrame {
     /// # Errors
     ///
     /// Timeout or device loss while waiting.
-    pub fn wait_timeout(&self, fx: &Ephekta, timeout: Duration) -> Result<()> {
+    pub fn wait_timeout(&self, fx: &Ephekta<'d>, timeout: Duration) -> Result<()> {
         fx.wait_fence(self.fence, timeout)
     }
 
@@ -407,7 +409,7 @@ impl OutputFrame {
     /// # Errors
     ///
     /// Device loss while waiting.
-    pub fn wait(&self, fx: &Ephekta) -> Result<()> {
+    pub fn wait(&self, fx: &Ephekta<'d>) -> Result<()> {
         Ok(fx.queue.poll(Maintain::WaitForSubmission(self.fence))?)
     }
 
@@ -437,16 +439,16 @@ impl OutputFrame {
     /// Missing bindless id, submit, or readback failure; on first
     /// readback, readback shader compilation failure (pipelines
     /// are lazy; see [`crate::PipelineCache`]).
-    pub fn read_pixels(&self, fx: &Ephekta) -> Result<Vec<[f32; 4]>> {
+    pub fn read_pixels(&self, fx: &Ephekta<'d>) -> Result<Vec<[f32; 4]>> {
         let [w, h] = self.size;
         let bytes = u64::from(w) * u64::from(h) * 16;
-        let staging = fx.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-readback"),
-            size: bytes.max(16),
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let staging = crate::gpu::create_buffer(
+            &fx.device,
+            Some("ephekta-readback"),
+            bytes.max(16),
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         let source_id = self
             .texture()
             .bindless_id(ResourceAccess::Read, 0)
@@ -454,16 +456,23 @@ impl OutputFrame {
         let output_id = staging
             .bindless_id(ResourceAccess::Write)
             .ok_or(Error::MissingBindlessId("staging"))?;
-        let mut encoder = fx.device.create_command_encoder(Some("ephekta-readback"));
+        let mut encoder = crate::gpu::encoder(&fx.device, Some("ephekta-readback"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-readback"));
-            pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
-            pass.set_bindings(&[source_id, output_id], &[w, h]);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-readback"));
+            let mut pass = pass.set_pipeline(&fx.pipelines.get(PipelineKind::Readback)?);
+            pass.set_bindings(
+                &[source_id, output_id],
+                ngpu::api::encoder::PushWords::new([w, h]),
+            );
             pass.declare_uses(&[
-                ResourceUse::texture(self.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&staging, Access::WRITE),
+                ResourceUse::texture(self.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&staging, BufferUse::COMPUTE_STORAGE_WRITE),
             ]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
         let index = fx.queue.submit([encoder.finish()?])?;
         fx.queue.wait_timeout(index, Duration::from_secs(30))?;

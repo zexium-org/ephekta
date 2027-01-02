@@ -9,7 +9,7 @@ use ephekta::{Effect, Ephekta, FrameDesc, Output, ToneMap};
 
 mod common;
 
-use common::gpu;
+use common::with_gpu;
 
 fn desc() -> FrameDesc {
     FrameDesc::new([64, 64])
@@ -17,7 +17,7 @@ fn desc() -> FrameDesc {
         .with_tone_map(ToneMap::None)
 }
 
-fn grade_frame(fx: &Ephekta, saturation: f32) -> ephekta::OutputFrame {
+fn grade_frame<'d>(fx: &Ephekta<'d>, saturation: f32) -> ephekta::OutputFrame<'d> {
     let mut frame = fx.begin(desc()).expect("begin");
     frame
         .effect(Effect::Grade {
@@ -32,42 +32,44 @@ fn grade_frame(fx: &Ephekta, saturation: f32) -> ephekta::OutputFrame {
 
 #[test]
 fn scratch_buffers_are_reused_across_frames() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    assert_eq!(fx.scratch_pool_stats(), (0, 0));
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        assert_eq!(fx.scratch_pool_stats(), (0, 0));
 
-    let first = grade_frame(&fx, 1.0);
-    first
-        .wait_timeout(&fx, Duration::from_secs(30))
-        .expect("wait first");
-    let (count, bytes) = fx.scratch_pool_stats();
-    assert!(
-        count > 0 && bytes > 0,
-        "pool after first frame: {count} buffers, {bytes} bytes"
-    );
+        let first = grade_frame(&fx, 1.0);
+        first
+            .wait_timeout(&fx, Duration::from_secs(30))
+            .expect("wait first");
+        let (count, bytes) = fx.scratch_pool_stats();
+        assert!(
+            count > 0 && bytes > 0,
+            "pool after first frame: {count} buffers, {bytes} bytes"
+        );
 
-    // Second identical frame must reuse, not grow the pool.
-    let second = grade_frame(&fx, 1.0);
-    second
-        .wait_timeout(&fx, Duration::from_secs(30))
-        .expect("wait second");
-    assert_eq!(fx.scratch_pool_stats(), (count, bytes));
+        // Second identical frame must reuse, not grow the pool.
+        let second = grade_frame(&fx, 1.0);
+        second
+            .wait_timeout(&fx, Duration::from_secs(30))
+            .expect("wait second");
+        assert_eq!(fx.scratch_pool_stats(), (count, bytes));
+    });
 }
 
 #[test]
 fn in_flight_frames_do_not_share_scratch() {
-    let Some((device, queue)) = gpu() else { return };
-    let fx = Ephekta::new(&device, &queue).expect("ephekta");
-    // Two frames submitted without waiting between them. If the second
-    // frame reused the first frame's params buffer and overwrote it
-    // before the GPU read it, results could cross-contaminate; the
-    // pool only hands out entries whose fence has completed.
-    let first = grade_frame(&fx, 1.0);
-    let second = grade_frame(&fx, 1.0);
-    for out in [first, second] {
-        out.wait_timeout(&fx, Duration::from_secs(30))
-            .expect("wait");
-        let pixels = out.read_pixels(&fx).expect("readback");
-        assert!(pixels.iter().all(|p| *p == [0.0, 0.0, 0.0, 0.0]));
-    }
+    let _ = with_gpu(|device, queue| {
+        let fx = Ephekta::new(&device, &queue).expect("ephekta");
+        // Two frames submitted without waiting between them. If the second
+        // frame reused the first frame's params buffer and overwrote it
+        // before the GPU read it, results could cross-contaminate; the
+        // pool only hands out entries whose fence has completed.
+        let first = grade_frame(&fx, 1.0);
+        let second = grade_frame(&fx, 1.0);
+        for out in [first, second] {
+            out.wait_timeout(&fx, Duration::from_secs(30))
+                .expect("wait");
+            let pixels = out.read_pixels(&fx).expect("readback");
+            assert!(pixels.iter().all(|p| *p == [0.0, 0.0, 0.0, 0.0]));
+        }
+    });
 }

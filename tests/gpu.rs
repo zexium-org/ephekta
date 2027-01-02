@@ -12,10 +12,9 @@
 
 use std::time::Duration;
 
-use ephekta::ngpu::api::{
-    Device, NgpuError, Queue, RuntimeFeatures, Texture, TextureDataLayout, TextureDesc,
-    TextureFlags, TextureFormat, TextureKind,
-};
+use ephekta::ngpu::api::device::{Device, Queue, RuntimeFeatures};
+use ephekta::ngpu::api::error::NgpuError;
+use ephekta::ngpu::api::resource::{TextureDataLayout, TextureFlags, TextureFormat, TextureKind};
 
 mod common;
 
@@ -59,7 +58,10 @@ mod phase6;
 #[path = "post.rs"]
 mod post;
 
-use common::gpu;
+use common::with_gpu;
+#[path = "common/texture.rs"]
+mod common_texture;
+use common_texture::{Texture, create_texture};
 use ephekta::reference;
 use ephekta::{
     Blend, ChromaSiting, ColorMeta, CropRect, Ephekta, Error, ExternalHandle, FrameDesc,
@@ -94,46 +96,45 @@ mod pattern;
 #[path = "gpu/planar.rs"]
 mod planar;
 
-fn try_target_texture(
-    device: &Device,
+fn try_target_texture<'d>(
+    device: &Device<'d>,
     size: [u32; 2],
     format: TextureFormat,
     kind: TextureKind,
     mip_levels: u32,
-) -> Result<Texture, NgpuError> {
-    device.create_texture(&TextureDesc {
-        label: Some("ephekta-test-output-target"),
-        width: size[0],
-        height: size[1],
+) -> Result<Texture<'d>, NgpuError> {
+    create_texture(
+        device,
+        Some("ephekta-test-output-target"),
+        [size[0], size[1]],
         format,
         kind,
-        flags: TextureFlags::COPY_SRC,
+        TextureFlags::COPY_SRC,
         mip_levels,
-    })
+    )
 }
 
-fn target_texture(
-    device: &Device,
+fn target_texture<'d>(
+    device: &Device<'d>,
     size: [u32; 2],
     format: TextureFormat,
     kind: TextureKind,
     mip_levels: u32,
-) -> Texture {
+) -> Texture<'d> {
     try_target_texture(device, size, format, kind, mip_levels).expect("target texture")
 }
 
-fn solid_texture(device: &Device, queue: &Queue, px: [f32; 4]) -> Texture {
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-test-solid"),
-            width: 4,
-            height: 4,
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+fn solid_texture<'d>(device: &Device<'d>, queue: &Queue<'d>, px: [f32; 4]) -> Texture<'d> {
+    let texture = create_texture(
+        device,
+        Some("ephekta-test-solid"),
+        [4, 4],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::new();
     for _ in 0..16 {
         for v in px {
@@ -141,7 +142,7 @@ fn solid_texture(device: &Device, queue: &Queue, px: [f32; 4]) -> Texture {
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {
@@ -156,19 +157,23 @@ fn solid_texture(device: &Device, queue: &Queue, px: [f32; 4]) -> Texture {
     texture
 }
 /// Upload an `Rgba32Float` texture from row-major pixels.
-fn pattern_texture(device: &Device, queue: &Queue, size: [u32; 2], pixels: &[[f32; 4]]) -> Texture {
+fn pattern_texture<'d>(
+    device: &Device<'d>,
+    queue: &Queue<'d>,
+    size: [u32; 2],
+    pixels: &[[f32; 4]],
+) -> Texture<'d> {
     assert_eq!(pixels.len(), (size[0] * size[1]) as usize);
-    let texture = device
-        .create_texture(&TextureDesc {
-            label: Some("ephekta-test-pattern"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })
-        .expect("texture");
+    let texture = create_texture(
+        device,
+        Some("ephekta-test-pattern"),
+        [size[0], size[1]],
+        TextureFormat::Rgba32Float,
+        TextureKind::DirectInterpolated,
+        TextureFlags::COPY_SRC,
+        1,
+    )
+    .expect("texture");
     let mut raw = Vec::with_capacity(pixels.len() * 16);
     for px in pixels {
         for v in px {
@@ -176,7 +181,7 @@ fn pattern_texture(device: &Device, queue: &Queue, size: [u32; 2], pixels: &[[f3
         }
     }
     queue
-        .write_texture(
+        .write_texture_sync(
             &texture,
             &raw,
             &TextureDataLayout {

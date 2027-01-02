@@ -17,7 +17,9 @@
 
 use std::time::Duration;
 
-use ngpu::api::{Access, Buffer, ResourceAccess, ResourceUse};
+use crate::gpu::Buffer;
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::ResourceAccess;
 
 use super::GrayImage;
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -50,7 +52,7 @@ pub struct ConnectedComponents {
     pub size: [u32; 2],
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Integral image (inclusive summed-area table) of a
     /// gray image, same size out: the value at `(x, y)` is
     /// the sum of all pixels above and to the left,
@@ -66,19 +68,17 @@ impl Ephekta {
     ///
     /// Missing bindless id, texture creation, pipeline, or
     /// submit failure.
-    pub fn cv_integral_image(&self, src: &GrayImage) -> Result<GrayImage> {
+    pub fn cv_integral_image(&self, src: &GrayImage<'d>) -> Result<GrayImage<'d>> {
         let size = src.size();
         let tmp = self.cv_create_gray(size)?;
         let dst = self.cv_create_gray(size)?;
         let buf0 = self.cv_create_u32_buffer("ephekta-cv-region", 1)?;
         let buf1 = self.cv_create_u32_buffer("ephekta-cv-region", 1)?;
         let changed = self.cv_create_u32_buffer("ephekta-cv-region-changed", 1)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-integral"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-integral"));
         self.cv_region_pass(&mut encoder, &tmp, src, &buf0, &buf1, &changed, size, 0, 0)?;
         self.cv_region_pass(&mut encoder, &dst, &tmp, &buf0, &buf1, &changed, size, 1, 0)?;
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 
@@ -97,7 +97,7 @@ impl Ephekta {
     ///
     /// Missing bindless id, buffer/texture creation,
     /// pipeline, or submit failure.
-    pub fn cv_distance_transform(&self, src: &GrayImage) -> Result<GrayImage> {
+    pub fn cv_distance_transform(&self, src: &GrayImage<'d>) -> Result<GrayImage<'d>> {
         let size = src.size();
         let pixels = size[0].saturating_mul(size[1]);
         let tmp = self.cv_create_gray(size)?;
@@ -111,12 +111,10 @@ impl Ephekta {
             .max(size[0].saturating_mul(size[1].saturating_add(1)));
         let buf1 = self.cv_create_u32_buffer("ephekta-cv-edt-z", z_count)?;
         let changed = self.cv_create_u32_buffer("ephekta-cv-region-changed", 1)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-distance-transform"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-distance-transform"));
         self.cv_region_pass(&mut encoder, &tmp, src, &buf0, &buf1, &changed, size, 2, 0)?;
         self.cv_region_pass(&mut encoder, &dst, &tmp, &buf0, &buf1, &changed, size, 3, 0)?;
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(dst)
     }
 
@@ -136,7 +134,7 @@ impl Ephekta {
     /// if the relaxation does not converge.
     pub fn cv_connected_components(
         &self,
-        src: &GrayImage,
+        src: &GrayImage<'d>,
         connectivity: Connectivity,
     ) -> Result<ConnectedComponents> {
         let size = src.size();
@@ -150,9 +148,8 @@ impl Ephekta {
             Connectivity::Eight => 8,
         };
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-connected-components"));
+        let mut encoder =
+            crate::gpu::encoder(&self.device, Some("ephekta-cv-connected-components"));
         self.cv_region_pass(
             &mut encoder,
             &dst,
@@ -164,7 +161,7 @@ impl Ephekta {
             4,
             aux,
         )?;
-        encoder.clear_buffer(&changed, 0, None);
+        crate::gpu::clear_buffer(&mut encoder, &changed)?;
         self.cv_region_pass(
             &mut encoder,
             &dst,
@@ -197,10 +194,8 @@ impl Ephekta {
                     "connected-component labeling did not converge",
                 ));
             }
-            let mut encoder = self
-                .device
-                .create_command_encoder(Some("ephekta-cv-ccl-relax"));
-            encoder.clear_buffer(&changed, 0, None);
+            let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-ccl-relax"));
+            crate::gpu::clear_buffer(&mut encoder, &changed)?;
             self.cv_region_pass(
                 &mut encoder,
                 &dst,
@@ -229,12 +224,12 @@ impl Ephekta {
     )]
     fn cv_region_pass(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        dst: &GrayImage,
-        src: &GrayImage,
-        buf0: &Buffer,
-        buf1: &Buffer,
-        changed: &Buffer,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        dst: &GrayImage<'d>,
+        src: &GrayImage<'d>,
+        buf0: &Buffer<'d>,
+        buf1: &Buffer<'d>,
+        changed: &Buffer<'d>,
         size: [u32; 2],
         mode: u32,
         aux: u32,
@@ -267,20 +262,24 @@ impl Ephekta {
             1 | 3 => [size[0].div_ceil(16), 1],
             _ => [size[0].div_ceil(16), size[1].div_ceil(16)],
         };
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-region"));
-        pass.set_pipeline(&pipeline);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-cv-region"));
+        let mut pass = pass.set_pipeline(&pipeline);
         pass.set_bindings(
             &[dst_id, src_id, buf0_id, buf1_id, changed_id],
-            &[size[0], size[1], mode, aux],
+            ngpu::api::encoder::PushWords::new([size[0], size[1], mode, aux]),
         );
         pass.declare_uses(&[
-            ResourceUse::texture(&dst.texture, Access::WRITE),
-            ResourceUse::texture(&src.texture, Access::READ | Access::SAMPLED),
-            ResourceUse::buffer(buf0, Access::READ | Access::WRITE),
-            ResourceUse::buffer(buf1, Access::READ | Access::WRITE),
-            ResourceUse::buffer(changed, Access::READ | Access::WRITE),
+            ResourceUse::texture(&dst.texture, TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(&src.texture, TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::buffer(buf0, BufferUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::buffer(buf1, BufferUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::buffer(changed, BufferUse::COMPUTE_STORAGE_WRITE),
         ]);
-        pass.dispatch_workgroups(dispatch[0], dispatch[1], 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(dispatch[0])?,
+            crate::gpu::workgroups(dispatch[1])?,
+            crate::gpu::workgroups(1)?,
+        );
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
-use ngpu::api::{NgpuError, PooledTexture};
+use crate::gpu::PooledTexture;
+use ngpu::api::error::NgpuError;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ pub const DEFAULT_POOL_BUDGET: u64 = 1 << 30;
 /// image (ping-pong by ownership, no history copy pass); the frame
 /// copy-on-writes before any later in-place operation would mutate
 /// the retained history. See `Frame::ensure_unique_working`.
-pub type SharedTexture = Arc<PooledTexture>;
+pub type SharedTexture<'d> = Arc<PooledTexture<'d>>;
 
 /// What one finished frame cost to encode.
 ///
@@ -119,6 +120,10 @@ pub enum Error {
     /// Output target texture cannot receive the finished frame:
     /// wrong size, unsupported format, or no storage-write view.
     InvalidOutputTarget(&'static str),
+    /// A resource or dispatch exceeds what ngpu can express:
+    /// zero size, a format/kind pair with no typed form, or a
+    /// workgroup count past the per-dimension limit.
+    InvalidResource(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -136,6 +141,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidTemporal => write!(f, "invalid temporal parameters"),
             Self::InvalidCv(what) => write!(f, "invalid CV parameters: {what}"),
+            Self::InvalidResource(what) => write!(f, "invalid resource: {what}"),
             Self::InvalidOutputTarget(what) => {
                 write!(f, "invalid output target: {what}")
             }

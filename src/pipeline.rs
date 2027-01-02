@@ -1,5 +1,8 @@
-use crate::Result;
-use ngpu::api::{ComputePipeline, ComputePipelineDesc, Device, ShaderDesc};
+use crate::gpu::ComputePipeline;
+use crate::{Error, Result};
+use ngpu::api::device::Device;
+use ngpu::api::pipeline::ComputePipelineDesc;
+use ngpu::api::shader::{ComputeStage, ShaderDesc};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -46,7 +49,7 @@ impl PipelineKind {
     /// Total number of pipelines in a fully warmed cache.
     pub(crate) const COUNT: usize = 32;
 
-    fn create_cv(self, device: &Device) -> Result<ComputePipeline> {
+    fn create_cv<'d>(self, device: &Device<'d>) -> Result<ComputePipeline<'d>> {
         match self {
             Self::CvNms => pipeline(
                 device,
@@ -108,7 +111,7 @@ impl PipelineKind {
         clippy::too_many_lines,
         reason = "one match arm per pipeline kind; splitting would scatter the registry"
     )]
-    pub(crate) fn create(self, device: &Device) -> Result<ComputePipeline> {
+    pub(crate) fn create<'d>(self, device: &Device<'d>) -> Result<ComputePipeline<'d>> {
         match self {
             Self::Clear => pipeline(device, "ephekta-clear", include_str!("shader/clear.slang")),
             Self::Composite => pipeline(
@@ -177,7 +180,7 @@ impl PipelineKind {
                 "ephekta-light-atrous",
                 include_str!("shader/lighting_atrous.slang"),
             ),
-            Self::LightShadeRt => lighting_pipeline(
+            Self::LightShadeRt => lighting_pipeline_rt(
                 device,
                 "ephekta-light-shade-rt",
                 include_str!("shader/lighting_rt.slang"),
@@ -224,54 +227,52 @@ impl PipelineKind {
 /// uses are never compiled at all. Cloning a cache is cheap; all
 /// clones share the same pipelines.
 ///
-/// A cache is bound to the device of the instance it came from.
-/// Passing it to an instance built on a different device makes
-/// pipeline creation and binding fail validation at submit time;
-/// share caches only between instances on one device.
+/// A cache carries the device brand `'d`: it can only be passed
+/// to an instance on the same device, by construction.
 #[derive(Clone)]
-pub struct PipelineCache {
-    pub(crate) inner: Arc<Mutex<PipelineCacheInner>>,
+pub struct PipelineCache<'d> {
+    pub(crate) inner: Arc<Mutex<PipelineCacheInner<'d>>>,
 }
 
-pub struct PipelineCacheInner {
-    pub(crate) device: Device,
-    pub(crate) clear: Option<ComputePipeline>,
-    pub(crate) composite: Option<ComputePipeline>,
-    pub(crate) output: Option<ComputePipeline>,
-    pub(crate) readback: Option<ComputePipeline>,
-    pub(crate) geom_cull: Option<ComputePipeline>,
-    pub(crate) geom_bin_count: Option<ComputePipeline>,
-    pub(crate) geom_scan: Option<ComputePipeline>,
-    pub(crate) geom_bin_fill: Option<ComputePipeline>,
-    pub(crate) geom_raster: Option<ComputePipeline>,
-    pub(crate) geom_resolve: Option<ComputePipeline>,
-    pub(crate) post: Option<ComputePipeline>,
-    pub(crate) light_visibility: Option<ComputePipeline>,
-    pub(crate) light_shade: Option<ComputePipeline>,
-    pub(crate) light_temporal: Option<ComputePipeline>,
-    pub(crate) light_atrous: Option<ComputePipeline>,
-    pub(crate) light_shade_rt: Option<ComputePipeline>,
-    pub(crate) temporal: Option<ComputePipeline>,
-    pub(crate) planar: Option<ComputePipeline>,
-    pub(crate) planes: Option<ComputePipeline>,
-    pub(crate) mesh: Option<ComputePipeline>,
-    pub(crate) cv: Option<ComputePipeline>,
-    pub(crate) cv_nms: Option<ComputePipeline>,
-    pub(crate) cv_lk: Option<ComputePipeline>,
-    pub(crate) cv_warp: Option<ComputePipeline>,
-    pub(crate) cv_filter: Option<ComputePipeline>,
-    pub(crate) cv_depth: Option<ComputePipeline>,
-    pub(crate) cv_tsdf: Option<ComputePipeline>,
-    pub(crate) cv_hist: Option<ComputePipeline>,
-    pub(crate) cv_canny: Option<ComputePipeline>,
-    pub(crate) cv_sift: Option<ComputePipeline>,
-    pub(crate) cv_sift_match: Option<ComputePipeline>,
-    pub(crate) cv_region: Option<ComputePipeline>,
+pub struct PipelineCacheInner<'d> {
+    pub(crate) device: Device<'d>,
+    pub(crate) clear: Option<ComputePipeline<'d>>,
+    pub(crate) composite: Option<ComputePipeline<'d>>,
+    pub(crate) output: Option<ComputePipeline<'d>>,
+    pub(crate) readback: Option<ComputePipeline<'d>>,
+    pub(crate) geom_cull: Option<ComputePipeline<'d>>,
+    pub(crate) geom_bin_count: Option<ComputePipeline<'d>>,
+    pub(crate) geom_scan: Option<ComputePipeline<'d>>,
+    pub(crate) geom_bin_fill: Option<ComputePipeline<'d>>,
+    pub(crate) geom_raster: Option<ComputePipeline<'d>>,
+    pub(crate) geom_resolve: Option<ComputePipeline<'d>>,
+    pub(crate) post: Option<ComputePipeline<'d>>,
+    pub(crate) light_visibility: Option<ComputePipeline<'d>>,
+    pub(crate) light_shade: Option<ComputePipeline<'d>>,
+    pub(crate) light_temporal: Option<ComputePipeline<'d>>,
+    pub(crate) light_atrous: Option<ComputePipeline<'d>>,
+    pub(crate) light_shade_rt: Option<ComputePipeline<'d>>,
+    pub(crate) temporal: Option<ComputePipeline<'d>>,
+    pub(crate) planar: Option<ComputePipeline<'d>>,
+    pub(crate) planes: Option<ComputePipeline<'d>>,
+    pub(crate) mesh: Option<ComputePipeline<'d>>,
+    pub(crate) cv: Option<ComputePipeline<'d>>,
+    pub(crate) cv_nms: Option<ComputePipeline<'d>>,
+    pub(crate) cv_lk: Option<ComputePipeline<'d>>,
+    pub(crate) cv_warp: Option<ComputePipeline<'d>>,
+    pub(crate) cv_filter: Option<ComputePipeline<'d>>,
+    pub(crate) cv_depth: Option<ComputePipeline<'d>>,
+    pub(crate) cv_tsdf: Option<ComputePipeline<'d>>,
+    pub(crate) cv_hist: Option<ComputePipeline<'d>>,
+    pub(crate) cv_canny: Option<ComputePipeline<'d>>,
+    pub(crate) cv_sift: Option<ComputePipeline<'d>>,
+    pub(crate) cv_sift_match: Option<ComputePipeline<'d>>,
+    pub(crate) cv_region: Option<ComputePipeline<'d>>,
     pub(crate) created: usize,
 }
 
-impl PipelineCache {
-    pub(crate) fn new(device: &Device) -> Self {
+impl<'d> PipelineCache<'d> {
+    pub(crate) fn new(device: &Device<'d>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PipelineCacheInner {
                 device: device.clone(),
@@ -326,7 +327,7 @@ impl PipelineCache {
         PipelineKind::COUNT
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, PipelineCacheInner> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, PipelineCacheInner<'d>> {
         // A poisoned lock only means another thread panicked while
         // compiling; the slots are still consistent (a pipeline is
         // stored only after creation succeeds), so keep using it.
@@ -339,7 +340,7 @@ impl PipelineCache {
         clippy::significant_drop_tightening,
         reason = "the guard must stay held across compilation so two instances cannot compile the same pipeline twice"
     )]
-    pub(crate) fn get(&self, kind: PipelineKind) -> Result<ComputePipeline> {
+    pub(crate) fn get(&self, kind: PipelineKind) -> Result<ComputePipeline<'d>> {
         let mut guard = self.lock();
         // Destructure so the slot borrow does not block `created`.
         let PipelineCacheInner {
@@ -425,24 +426,57 @@ impl PipelineCache {
     }
 }
 
-pub fn geom_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
+pub fn geom_pipeline<'d>(
+    device: &Device<'d>,
+    label: &str,
+    entry: &str,
+) -> Result<ComputePipeline<'d>> {
     let source = format!("{}{}", include_str!("shader/geom_common.slang"), entry);
     pipeline(device, label, &source)
 }
 
-pub fn lighting_pipeline(device: &Device, label: &str, entry: &str) -> Result<ComputePipeline> {
+pub fn lighting_pipeline<'d>(
+    device: &Device<'d>,
+    label: &str,
+    entry: &str,
+) -> Result<ComputePipeline<'d>> {
     let source = format!("{}{}", include_str!("shader/lighting_common.slang"), entry);
     pipeline(device, label, &source)
 }
 
-pub fn pipeline(device: &Device, label: &str, source: &str) -> Result<ComputePipeline> {
-    let shader = device.create_shader(&ShaderDesc {
+pub fn lighting_pipeline_rt<'d>(
+    device: &Device<'d>,
+    label: &str,
+    entry: &str,
+) -> Result<ComputePipeline<'d>> {
+    let source = format!("{}{}", include_str!("shader/lighting_common.slang"), entry);
+    let proof = device
+        .capability_ray_query()
+        .ok_or(Error::RayQueryUnsupported)?;
+    pipeline_with_proof(device, label, &source, proof)
+}
+
+pub fn pipeline<'d>(device: &Device<'d>, label: &str, source: &str) -> Result<ComputePipeline<'d>> {
+    pipeline_with_proof(device, label, source, ())
+}
+
+fn pipeline_with_proof<'d, P: ngpu::api::accel::RayQueryProof<'d>>(
+    device: &Device<'d>,
+    label: &str,
+    source: &str,
+    proof: P,
+) -> Result<ComputePipeline<'d>> {
+    let shader = device.create_shader_as::<ComputeStage>(&ShaderDesc {
         label: Some(label),
         source,
         gpu_types: &[],
     })?;
-    Ok(device.create_compute_pipeline(&ComputePipelineDesc {
-        label: Some(label),
-        shader: &shader,
-    })?)
+    Ok(device.create_compute_pipeline(
+        proof,
+        None,
+        &ComputePipelineDesc {
+            label: Some(label),
+            shader: &shader,
+        },
+    )?)
 }

@@ -8,7 +8,7 @@
 //! it runs identically on lavapipe, WARP, and Metal; ngpu mesh
 //! pipelines remain available for a later geometry-heavy phase.
 
-use ngpu::api::Texture;
+use crate::gpu::Texture;
 
 use crate::{Error, Result};
 
@@ -179,7 +179,7 @@ impl Instance {
 /// A recorded instance batch. The atlas is required only when the
 /// batch contains [`Shape::Glyph`] instances.
 #[derive(Clone)]
-pub(crate) struct InstanceBatch {
+pub(crate) struct InstanceBatch<'d> {
     pub instances: Vec<Instance>,
-    pub atlas: Option<Texture>,
+    pub atlas: Option<Texture<'d>>,
 }

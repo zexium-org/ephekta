@@ -3,7 +3,7 @@ use crate::{
     PlanarOutputDesc, Primaries, Range, ToneMap, Transfer, Transform, VideoFormat, WorkingSpace,
     layer_dispatch_rect, planar_plane_layout, planar_plane_mode, validate_planar_size,
 };
-use ngpu::api::TextureFormat;
+use ngpu::api::resource::TextureFormat;
 
 #[cfg(test)]
 use crate::*;

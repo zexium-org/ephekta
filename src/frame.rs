@@ -1,3 +1,4 @@
+use crate::gpu::Texture;
 use crate::graph::{Graph, Pass};
 use crate::{
     Blend, ChromaSiting, ColorMeta, Effect, Ephekta, Error, FrameDesc, FrameStats, ImportedFrame,
@@ -5,8 +6,7 @@ use crate::{
     Shape, TaaOptions, Transfer, Transform, UpscaleOptions, VideoFormat, geometry, lighting,
     planes::PlaneScene,
 };
-use ngpu::api::Texture;
-use ngpu::api::TextureFormat;
+use ngpu::api::resource::TextureFormat;
 use std::cell::RefCell;
 use std::time::Instant;
 
@@ -14,17 +14,17 @@ use std::time::Instant;
 /// exactly the order they were recorded, so effects can sit between
 /// layers (per-layer effects) and geometry/lighting can interleave
 /// with compositing.
-pub enum FrameOp {
-    Layer(LayerRecord),
-    Instances(geometry::InstanceBatch),
-    Effect(Effect),
+pub enum FrameOp<'d> {
+    Layer(LayerRecord<'d>),
+    Instances(geometry::InstanceBatch<'d>),
+    Effect(Effect<'d>),
     Lighting(lighting::LightingScene),
-    Planes(Box<PlaneScene>),
+    Planes(Box<PlaneScene<'d>>),
     Taa(TaaOptions),
     Upscale(UpscaleOptions),
 }
 
-impl FrameOp {
+impl FrameOp<'_> {
     /// The internal pass this operation records as; used to verify
     /// the recorded pass order against the operations at finish.
     pub(crate) const fn pass(&self) -> Pass {
@@ -41,8 +41,8 @@ impl FrameOp {
 
 /// Frame being recorded. Operations are stored and encoded at
 /// [`crate::Frame::finish`] in recording order.
-pub struct Frame<'a> {
-    pub(crate) fx: &'a Ephekta,
+pub struct Frame<'d, 'a> {
+    pub(crate) fx: &'a Ephekta<'d>,
     pub(crate) desc: FrameDesc,
     /// Working size at the current recording point: `desc.size`
     /// until an upscale is recorded, its target afterwards.
@@ -50,13 +50,13 @@ pub struct Frame<'a> {
     /// pixels of the working size at their recording point.
     pub(crate) current_size: [u32; 2],
     pub(crate) graph: Graph,
-    pub(crate) ops: Vec<FrameOp>,
+    pub(crate) ops: Vec<FrameOp<'d>>,
     pub(crate) layers_recorded: usize,
     pub(crate) taa_recorded: bool,
     pub(crate) upscale_recorded: bool,
     /// Scratch buffers allocated for this frame; returned to the
     /// [`crate::Ephekta`] pool, tagged with the submission fence, at submit.
-    pub(crate) scratch: RefCell<Vec<ScratchBuffer>>,
+    pub(crate) scratch: RefCell<Vec<ScratchBuffer<'d>>>,
     /// Encoding counters accumulated for [`FrameStats`].
     pub(crate) stats: RefCell<FrameStats>,
 }
@@ -157,7 +157,7 @@ pub fn layer_dispatch_rect(
     Some(rect)
 }
 
-impl Frame<'_> {
+impl<'d> Frame<'d, '_> {
     #[expect(clippy::cast_precision_loss)]
     /// Composite one layer over the layers below it.
     ///
@@ -167,7 +167,7 @@ impl Frame<'_> {
     /// rectangle is empty or outside the source.
     pub fn layer(
         &mut self,
-        source: LayerSource<'_>,
+        source: LayerSource<'d, '_>,
         meta: ColorMeta,
         transform: Transform,
         blend: Blend,
@@ -191,27 +191,11 @@ impl Frame<'_> {
                 blend,
                 opacity,
             },
-            LayerSource::Video(frame) => {
-                let planes = frame.planes();
-                let first = planes
-                    .first()
-                    .ok_or(Error::InvalidLayer("video frame has no planes"))?;
-                let pick = |i: usize| planes.get(i).unwrap_or(first).clone();
-                LayerRecord {
-                    planes: [pick(0), pick(1), pick(2)],
-                    mode: match frame.format() {
-                        VideoFormat::Nv12 => 1,
-                        VideoFormat::Yuv420p => 2,
-                        // Imported planes are 16-bit views; uploads are packed bytes.
-                        VideoFormat::P010 if first.format() == TextureFormat::R16Unorm => 4,
-                        VideoFormat::P010 => 3,
-                    },
-                    src_size: [frame.width(), frame.height()],
-                    meta,
-                    transform,
-                    blend,
-                    opacity,
-                }
+            LayerSource::Video2(frame) => {
+                Self::video_record(frame, meta, transform, blend, opacity)
+            }
+            LayerSource::Video3(frame) => {
+                Self::video_record(frame, meta, transform, blend, opacity)
             }
         };
         if let Some(crop) = transform.crop {
@@ -230,6 +214,33 @@ impl Frame<'_> {
         Ok(())
     }
 
+    fn video_record<const PLANES: usize>(
+        frame: &crate::PlanarVideoFrame<'d, PLANES>,
+        meta: ColorMeta,
+        transform: Transform,
+        blend: Blend,
+        opacity: f32,
+    ) -> LayerRecord<'d> {
+        let planes = frame.planes();
+        let first = &planes[0];
+        let pick = |i: usize| planes.get(i).unwrap_or(first).clone().erase_kind();
+        LayerRecord {
+            planes: [pick(0), pick(1), pick(2)],
+            mode: match frame.format() {
+                VideoFormat::Nv12 => 1,
+                VideoFormat::Yuv420p => 2,
+                // Imported planes are 16-bit views; uploads are packed bytes.
+                VideoFormat::P010 if first.format() == TextureFormat::R16Unorm => 4,
+                VideoFormat::P010 => 3,
+            },
+            src_size: [frame.width(), frame.height()],
+            meta,
+            transform,
+            blend,
+            opacity,
+        }
+    }
+
     /// Composite an imported frame with its stored color metadata.
     ///
     /// # Errors
@@ -237,13 +248,13 @@ impl Frame<'_> {
     /// As [`Self::layer`].
     pub fn imported_layer(
         &mut self,
-        imported: &ImportedFrame,
+        imported: &ImportedFrame<'d>,
         transform: Transform,
         blend: Blend,
         opacity: f32,
     ) -> Result<()> {
         self.layer(
-            LayerSource::Video(imported.frame()),
+            imported.source(),
             imported.meta(),
             transform,
             blend,
@@ -258,7 +269,7 @@ impl Frame<'_> {
     /// As [`Self::layer`].
     pub fn imported_texture_layer(
         &mut self,
-        imported: &ImportedTexture,
+        imported: &ImportedTexture<'d>,
         transform: Transform,
         blend: Blend,
         opacity: f32,
@@ -279,7 +290,7 @@ impl Frame<'_> {
     /// # Errors
     ///
     /// Invalid instance parameters, or glyphs without an atlas.
-    pub fn instances(&mut self, instances: &[Instance], atlas: Option<&Texture>) -> Result<()> {
+    pub fn instances(&mut self, instances: &[Instance], atlas: Option<&Texture<'d>>) -> Result<()> {
         for instance in instances {
             instance.validate()?;
             if instance.shape == Shape::Glyph && atlas.is_none() {
@@ -301,7 +312,7 @@ impl Frame<'_> {
     /// # Errors
     ///
     /// Invalid effect parameters.
-    pub fn effect(&mut self, effect: Effect) -> Result<()> {
+    pub fn effect(&mut self, effect: Effect<'d>) -> Result<()> {
         effect.validate()?;
         self.ops.push(FrameOp::Effect(effect));
         self.graph.push(Pass::Post);

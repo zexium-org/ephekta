@@ -27,10 +27,9 @@
 //! ([`TsdfVolume::read_voxels`], [`RaycastMaps::read_normals`],
 //! and [`GrayImage::read_pixels`] on the raycast depth).
 
-use ngpu::api::{
-    Access, Buffer, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse, Texture,
-    TextureDesc, TextureFlags, TextureFormat, TextureKind,
-};
+use crate::gpu::{Buffer, Texture};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess, TextureFlags, TextureFormat, TextureKind};
 
 use super::{DepthIntrinsics, GrayImage};
 use crate::{Ephekta, Error, PipelineKind, Result};
@@ -46,15 +45,15 @@ const MAX_VOXELS: u64 = 1 << 23;
 /// [`Ephekta::cv_tsdf_volume`], fold depth images in with
 /// [`Ephekta::cv_tsdf_integrate`], and render views out with
 /// [`Ephekta::cv_tsdf_raycast`].
-pub struct TsdfVolume {
-    buffer: Buffer,
+pub struct TsdfVolume<'d> {
+    buffer: Buffer<'d>,
     dims: [u32; 3],
     voxel_size: f32,
     origin: [f32; 3],
     truncation: f32,
 }
 
-impl TsdfVolume {
+impl TsdfVolume<'_> {
     #[must_use]
     pub const fn dims(&self) -> [u32; 3] {
         self.dims
@@ -150,7 +149,7 @@ fn validate_pose(pose: &[f32; 12]) -> Result<()> {
     }
 }
 
-impl Ephekta {
+impl<'d> Ephekta<'d> {
     /// Create a zeroed dense TSDF volume: `dims` voxels of
     /// `voxel_size` metres from `origin`, with signed
     /// distances truncated at `truncation` metres (kornia-3d
@@ -168,7 +167,7 @@ impl Ephekta {
         voxel_size: f32,
         origin: [f32; 3],
         truncation: f32,
-    ) -> Result<TsdfVolume> {
+    ) -> Result<TsdfVolume<'d>> {
         let count = u64::from(dims[0]) * u64::from(dims[1]) * u64::from(dims[2]);
         if dims.contains(&0) || count > MAX_VOXELS {
             return Err(Error::InvalidCv("TSDF grid must hold 1..=8M voxels"));
@@ -182,18 +181,16 @@ impl Ephekta {
         if !origin.iter().all(|v| v.is_finite()) {
             return Err(Error::InvalidCv("origin must be finite"));
         }
-        let buffer = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-tsdf-volume"),
-            size: count * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(Some("ephekta-cv-tsdf-clear"));
-        encoder.clear_buffer(&buffer, 0, None);
-        self.queue.submit([encoder.finish()?])?;
+        let buffer = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-tsdf-volume"),
+            count * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-tsdf-clear"));
+        crate::gpu::clear_buffer(&mut encoder, &buffer)?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(TsdfVolume {
             buffer,
             dims,
@@ -220,8 +217,8 @@ impl Ephekta {
     /// outside 1..=65535; dispatch failure otherwise.
     pub fn cv_tsdf_integrate(
         &self,
-        volume: &TsdfVolume,
-        depth: &GrayImage,
+        volume: &TsdfVolume<'d>,
+        depth: &GrayImage<'d>,
         intrinsics: DepthIntrinsics,
         sensor_from_volume: [f32; 12],
         depth_range: [f32; 2],
@@ -286,12 +283,12 @@ impl Ephekta {
     )]
     pub fn cv_tsdf_raycast(
         &self,
-        volume: &TsdfVolume,
+        volume: &TsdfVolume<'d>,
         size: [u32; 2],
         intrinsics: DepthIntrinsics,
         volume_from_sensor: [f32; 12],
         params: &RaycastParams,
-    ) -> Result<RaycastMaps> {
+    ) -> Result<RaycastMaps<'d>> {
         if size[0] == 0 || size[1] == 0 {
             return Err(Error::InvalidSize(size));
         }
@@ -356,16 +353,16 @@ impl Ephekta {
         })
     }
 
-    fn cv_create_normal(&self, size: [u32; 2]) -> Result<Texture> {
-        Ok(self.device.create_texture(&TextureDesc {
-            label: Some("ephekta-cv-raycast-normal"),
-            width: size[0],
-            height: size[1],
-            format: TextureFormat::Rgba32Float,
-            kind: TextureKind::DirectInterpolated,
-            flags: TextureFlags::COPY_SRC,
-            mip_levels: 1,
-        })?)
+    fn cv_create_normal(&self, size: [u32; 2]) -> Result<Texture<'d>> {
+        crate::gpu::create_texture(
+            &self.device,
+            Some("ephekta-cv-raycast-normal"),
+            [size[0], size[1]],
+            TextureFormat::Rgba32Float,
+            TextureKind::DirectInterpolated,
+            TextureFlags::COPY_SRC,
+            1,
+        )
     }
 
     #[expect(
@@ -374,28 +371,28 @@ impl Ephekta {
     )]
     fn cv_tsdf_dispatch(
         &self,
-        volume: &TsdfVolume,
-        dst_depth: &GrayImage,
-        dst_normal: &Texture,
-        depth_src: &GrayImage,
+        volume: &TsdfVolume<'d>,
+        dst_depth: &GrayImage<'d>,
+        dst_normal: &Texture<'d>,
+        depth_src: &GrayImage<'d>,
         rows: &[[f32; 4]; 12],
         count: u32,
         mode: u32,
     ) -> Result<()> {
-        let params = self.device.create_buffer(&BufferDesc {
-            label: Some("ephekta-cv-tsdf-params"),
-            size: 12 * 16,
-            kind: BufferKind::Scattered,
-            element_stride: Some(16),
-            flags: BufferFlags::COPY_SRC,
-        })?;
+        let params = crate::gpu::create_buffer(
+            &self.device,
+            Some("ephekta-cv-tsdf-params"),
+            12 * 16,
+            16,
+            BufferUsage::COPY_SRC,
+        )?;
         let mut raw = Vec::with_capacity(12 * 16);
         for row in rows {
             for value in row {
                 raw.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.queue.write_buffer(&params, 0, &raw)?;
+        self.queue.write_buffer_sync(&params, 0, &raw)?;
         let dst_depth_id = dst_depth
             .texture
             .bindless_id(ResourceAccess::Write, 0)
@@ -418,24 +415,28 @@ impl Ephekta {
             .bindless_id(ResourceAccess::Read)
             .ok_or(Error::MissingBindlessId("cv tsdf params"))?;
         let pipeline = self.pipelines.get(PipelineKind::CvTsdf)?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-cv-tsdf"));
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-cv-tsdf"));
         {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-cv-tsdf"));
-            pass.set_pipeline(&pipeline);
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-cv-tsdf"));
+            let mut pass = pass.set_pipeline(&pipeline);
             pass.set_bindings(
                 &[dst_depth_id, dst_normal_id, depth_id, volume_id, params_id],
-                &[count, mode],
+                ngpu::api::encoder::PushWords::new([count, mode]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(&dst_depth.texture, Access::WRITE),
-                ResourceUse::texture(dst_normal, Access::WRITE),
-                ResourceUse::texture(&depth_src.texture, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&volume.buffer, Access::READ | Access::WRITE),
-                ResourceUse::buffer(&params, Access::READ),
+                ResourceUse::texture(&dst_depth.texture, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(dst_normal, TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(&depth_src.texture, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&volume.buffer, BufferUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&params, BufferUse::COMPUTE_STORAGE_READ),
             ]);
-            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(count.div_ceil(64))?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(())
     }
 }
@@ -447,7 +448,7 @@ impl Ephekta {
     reason = "dims and image sizes are exact in f32 at these caps"
 )]
 fn tsdf_rows(
-    volume: &TsdfVolume,
+    volume: &TsdfVolume<'_>,
     intrinsics: DepthIntrinsics,
     pose: &[f32; 12],
     range: [f32; 4],

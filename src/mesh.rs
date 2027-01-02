@@ -6,9 +6,9 @@
 //! hands the mesh to [`crate::Plane::surface`] so that shadow and
 //! reflection rays hit it.
 
-use ngpu::api::{
-    Access, Buffer, BufferDesc, BufferFlags, BufferKind, ResourceAccess, ResourceUse, Texture,
-};
+use crate::gpu::{Buffer, Texture};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::{BufferUsage, ResourceAccess};
 
 use crate::{Ephekta, Error, PipelineKind, Result};
 
@@ -21,10 +21,10 @@ const RECORDS: u64 = 5 + SEGMENTS as u64 * 3;
 
 /// What to extrude.
 #[derive(Clone)]
-pub struct Extrusion {
+pub struct Extrusion<'d> {
     /// Frame-sized premultiplied RGBA; its outline shapes the walls
     /// and its pixels color the mesh.
-    pub image: Texture,
+    pub image: Texture<'d>,
     /// Rows of the homography from image NDC to the local xy plane.
     pub rows: [[f32; 3]; 3],
     /// Column-major model-view-projection of the local space.
@@ -43,43 +43,43 @@ pub struct Extrusion {
 /// `(x * w, y * w, w)` for screen pixel `(x, y)` at view depth `w`, so a
 /// rasterizer clips them.
 #[derive(Clone)]
-pub struct Mesh {
-    pub(crate) image: Texture,
-    pub(crate) geometry: Buffer,
-    pub(crate) nodes: Buffer,
+pub struct Mesh<'d> {
+    pub(crate) image: Texture<'d>,
+    pub(crate) geometry: Buffer<'d>,
+    pub(crate) nodes: Buffer<'d>,
 }
 
-impl Mesh {
+impl<'d> Mesh<'d> {
     /// Vertices of the triangle list the walls and the two faces expand
     /// to; unused walls form degenerate triangles.
     pub const VERTEX_COUNT: u32 = SEGMENTS * 6 + 12;
 
     /// `float4` records a vertex shader expands, see `shader/mesh.slang`.
     #[must_use]
-    pub const fn geometry(&self) -> &Buffer {
+    pub const fn geometry(&self) -> &Buffer<'d> {
         &self.geometry
     }
 
     /// The image the mesh was extruded from.
     #[must_use]
-    pub const fn image(&self) -> &Texture {
+    pub const fn image(&self) -> &Texture<'d> {
         &self.image
     }
 }
 
-impl Ephekta {
-    fn mesh_buffer(&self, label: &'static str, bytes: u64, stride: u32) -> Result<Buffer> {
-        Ok(self.device.create_buffer(&BufferDesc {
-            label: Some(label),
-            size: bytes,
-            kind: BufferKind::Scattered,
-            element_stride: Some(stride),
-            flags: BufferFlags::COPY_DST,
-        })?)
+impl<'d> Ephekta<'d> {
+    fn mesh_buffer(&self, label: &'static str, bytes: u64, stride: u32) -> Result<Buffer<'d>> {
+        crate::gpu::create_buffer(
+            &self.device,
+            Some(label),
+            bytes,
+            stride,
+            BufferUsage::COPY_DST,
+        )
     }
 
     /// The pyramid is only needed while building, so meshes share it.
-    fn mesh_heap(&self, leaves: u32) -> Result<Buffer> {
+    fn mesh_heap(&self, leaves: u32) -> Result<Buffer<'d>> {
         let bytes = u64::from(leaves) * 8;
         let mut slot = self.mesh_heap.borrow_mut();
         if let Some(heap) = slot.as_ref().filter(|heap| heap.size() >= bytes) {
@@ -95,7 +95,7 @@ impl Ephekta {
     /// # Errors
     ///
     /// Non-finite values, or buffer, pipeline or submission failure.
-    pub fn extrude(&self, spec: &Extrusion, reuse: Option<Mesh>) -> Result<Mesh> {
+    pub fn extrude(&self, spec: &Extrusion<'d>, reuse: Option<Mesh<'d>>) -> Result<Mesh<'d>> {
         let finite = spec
             .rows
             .iter()
@@ -141,7 +141,7 @@ impl Ephekta {
             .flat_map(f32::to_le_bytes)
             .collect();
         let params = self.mesh_buffer("ephekta-mesh-params", lanes.len() as u64, 16)?;
-        self.queue.write_buffer(&params, 0, &lanes)?;
+        self.queue.write_buffer_sync(&params, 0, &lanes)?;
 
         let missing = || Error::MissingBindlessId("mesh");
         let ids = [
@@ -161,34 +161,39 @@ impl Ephekta {
                 .ok_or_else(missing)?,
         ];
         let pipeline = self.pipelines.get(PipelineKind::Mesh)?;
-        let mut encoder = self.device.create_command_encoder(Some("ephekta-mesh"));
-        let mut dispatch = |mode: u32, first: u32, threads: u32| {
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-mesh"));
-            pass.set_pipeline(&pipeline);
-            pass.set_bindings(&ids, &[mode, first]);
-            let both = Access::READ | Access::WRITE;
+        let mut encoder = crate::gpu::encoder(&self.device, Some("ephekta-mesh"));
+        let mut dispatch = |mode: u32, first: u32, threads: u32| -> Result<()> {
+            let pass = crate::gpu::begin_compute(&mut encoder, Some("ephekta-mesh"));
+            let mut pass = pass.set_pipeline(&pipeline);
+            pass.set_bindings(&ids[..], ngpu::api::encoder::PushWords::new([mode, first]));
+            let both = BufferUse::COMPUTE_STORAGE_WRITE;
             pass.declare_uses(&[
-                ResourceUse::texture(&spec.image, Access::READ | Access::SAMPLED),
-                ResourceUse::buffer(&params, Access::READ),
+                ResourceUse::texture(&spec.image, TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::buffer(&params, BufferUse::COMPUTE_STORAGE_READ),
                 ResourceUse::buffer(&heap, both),
                 ResourceUse::buffer(&mesh.geometry, both),
                 ResourceUse::buffer(&mesh.nodes, both),
             ]);
-            pass.dispatch_workgroups(threads.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(threads.div_ceil(64))?,
+                crate::gpu::workgroups(1)?,
+                crate::gpu::workgroups(1)?,
+            );
+            Ok(())
         };
         // Each level holds as many nodes as its first index.
         let levels = |count: u32| {
             std::iter::successors(Some(count / 2), |n| Some(n / 2)).take_while(|&n| n > 0)
         };
-        dispatch(0, 0, leaves);
+        dispatch(0, 0, leaves)?;
         for first in levels(leaves) {
-            dispatch(1, first, first);
+            dispatch(1, first, first)?;
         }
-        dispatch(2, 0, SEGMENTS);
+        dispatch(2, 0, SEGMENTS)?;
         for first in levels(SEGMENTS) {
-            dispatch(3, first, first);
+            dispatch(3, first, first)?;
         }
-        self.queue.submit([encoder.finish()?])?;
+        let _ = self.queue.submit([encoder.finish()?])?;
         Ok(mesh)
     }
 }

@@ -1,12 +1,14 @@
+use crate::gpu::Texture;
 use crate::graph::Pass;
 use crate::{
     Error, Frame, FrameOp, Light, LightingOptions, LitQuad, PipelineKind, Result, ShadowMode,
     SharedTexture, lighting,
 };
-use ngpu::api::{Access, ResourceAccess, ResourceUse, Texture};
+use ngpu::api::encoder::{BufferUse, ResourceUse, TextureUse};
+use ngpu::api::resource::ResourceAccess;
 use std::sync::Arc;
 
-impl Frame<'_> {
+impl<'d> Frame<'d, '_> {
     /// Record a lighting scene: visibility buffer, deferred shading,
     /// soft shadows, reflection/refraction, SVGF denoising. Applied
     /// at this point in the recording order.
@@ -43,7 +45,7 @@ impl Frame<'_> {
         &self,
         label: &'static str,
         lanes: &[[f32; 4]],
-    ) -> Result<ngpu::api::Buffer> {
+    ) -> Result<crate::gpu::Buffer<'d>> {
         let buffer = self.storage_buffer(label, (lanes.len().max(1) * 16) as u64, 16)?;
         let mut raw = Vec::with_capacity(lanes.len().max(1) * 16);
         for lane in lanes {
@@ -54,17 +56,17 @@ impl Frame<'_> {
         if raw.is_empty() {
             raw.resize(16, 0);
         }
-        self.fx.queue.write_buffer(&buffer, 0, &raw)?;
+        self.fx.queue.write_buffer_sync(&buffer, 0, &raw)?;
         Ok(buffer)
     }
 
     #[expect(clippy::too_many_lines)]
     pub(crate) fn encode_lighting(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        working: SharedTexture,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        working: SharedTexture<'d>,
         scene: &lighting::LightingScene,
-    ) -> Result<SharedTexture> {
+    ) -> Result<SharedTexture<'d>> {
         let [w, h] = [working.texture().width(), working.texture().height()];
         if scene.quads.is_empty() {
             return Ok(working);
@@ -106,8 +108,9 @@ impl Frame<'_> {
         let vis = self.acquire("ephekta-visibility", [w, h])?;
         {
             self.note_pass();
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-lighting"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightVisibility)?);
+            let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-lighting"));
+            let mut pass =
+                pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightVisibility)?);
             pass.set_bindings(
                 &[
                     vis.texture()
@@ -115,14 +118,18 @@ impl Frame<'_> {
                         .ok_or(Error::MissingBindlessId("visibility"))?,
                     Self::buffer_id(&quads_buf, ResourceAccess::Read, "lit quads")?,
                 ],
-                &[w, h, quad_count],
+                ngpu::api::encoder::PushWords::new([w, h, quad_count]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(vis.texture(), Access::WRITE),
-                ResourceUse::buffer(&quads_buf, Access::READ),
+                ResourceUse::texture(vis.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::buffer(&quads_buf, BufferUse::COMPUTE_STORAGE_READ),
             ]);
             self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
         }
 
         let shaded = self.acquire("ephekta-shaded", [w, h])?;
@@ -143,22 +150,29 @@ impl Frame<'_> {
             Self::buffer_id(&params_buf, ResourceAccess::Read, "light params")?,
         ];
         let shade_uses = [
-            ResourceUse::texture(shaded.texture(), Access::WRITE),
-            ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
-            ResourceUse::texture(working.texture(), Access::READ | Access::SAMPLED),
-            ResourceUse::buffer(&quads_buf, Access::READ),
-            ResourceUse::buffer(&lights_buf, Access::READ),
-            ResourceUse::buffer(&params_buf, Access::READ),
+            ResourceUse::texture(shaded.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(vis.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::texture(working.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::buffer(&quads_buf, BufferUse::COMPUTE_STORAGE_READ),
+            ResourceUse::buffer(&lights_buf, BufferUse::COMPUTE_STORAGE_READ),
+            ResourceUse::buffer(&params_buf, BufferUse::COMPUTE_STORAGE_READ),
         ];
         match scene.options.shadow_mode {
             ShadowMode::Analytic => {
                 self.note_pass();
-                let mut pass = encoder.begin_compute_pass(Some("ephekta-shade"));
-                pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightShade)?);
-                pass.set_bindings(&shade_ids, &[w, h, quad_count, light_count, samples]);
+                let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-shade"));
+                let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightShade)?);
+                pass.set_bindings(
+                    &shade_ids[..],
+                    ngpu::api::encoder::PushWords::new([w, h, quad_count, light_count, samples]),
+                );
                 pass.declare_uses(&shade_uses);
                 self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-                pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+                pass.dispatch_workgroups(
+                    crate::gpu::workgroups(w.div_ceil(16))?,
+                    crate::gpu::workgroups(h.div_ceil(16))?,
+                    crate::gpu::workgroups(1)?,
+                );
             }
             ShadowMode::RayQuery => {
                 // Compile (first use only) before encoding the AS
@@ -166,16 +180,26 @@ impl Frame<'_> {
                 // untouched.
                 let pipeline = self.fx.pipelines.get(PipelineKind::LightShadeRt)?;
                 let tlas = self.build_tlas(encoder, scene)?;
-                let tlas_id = tlas.bindless_id().ok_or(Error::MissingBindlessId("tlas"))?;
+                let tlas_id = tlas
+                    .bindless_id()
+                    .ok_or(Error::MissingBindlessId("tlas"))?
+                    .erase_kind();
                 let mut ids = vec![tlas_id];
                 ids.extend_from_slice(&shade_ids);
                 self.note_pass();
-                let mut pass = encoder.begin_compute_pass(Some("ephekta-shade-rt"));
-                pass.set_pipeline(&pipeline);
-                pass.set_bindings(&ids, &[w, h, quad_count, light_count, samples]);
+                let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-shade-rt"));
+                let mut pass = pass.set_pipeline(&pipeline);
+                pass.set_bindings(
+                    &ids[..],
+                    ngpu::api::encoder::PushWords::new([w, h, quad_count, light_count, samples]),
+                );
                 pass.declare_uses(&shade_uses);
                 self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-                pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+                pass.dispatch_workgroups(
+                    crate::gpu::workgroups(w.div_ceil(16))?,
+                    crate::gpu::workgroups(h.div_ceil(16))?,
+                    crate::gpu::workgroups(1)?,
+                );
                 // Keep the TLAS alive until submit: leak into history
                 // slot is wrong; instead retain via a thread-local is
                 // also wrong. The encoder retains accel builds, and
@@ -194,8 +218,8 @@ impl Frame<'_> {
         {
             let dst = self.acquire("ephekta-temporal", [w, h])?;
             self.note_pass();
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightTemporal)?);
+            let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-temporal"));
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightTemporal)?);
             pass.set_bindings(
                 &[
                     dst.texture()
@@ -217,24 +241,28 @@ impl Frame<'_> {
                         .bindless_id(ResourceAccess::Read, 0)
                         .ok_or(Error::MissingBindlessId("history vis"))?,
                 ],
-                &[w, h, scene.options.temporal_alpha.to_bits()],
+                ngpu::api::encoder::PushWords::new([w, h, scene.options.temporal_alpha.to_bits()]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(dst.texture(), Access::WRITE),
-                ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::texture(history.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::texture(history_vis.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(dst.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(current.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(history.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(vis.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(history_vis.texture(), TextureUse::COMPUTE_SAMPLED_READ),
             ]);
             self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
             current = dst;
         }
         for iteration in 0..scene.options.denoise_iterations {
             let dst = self.acquire("ephekta-atrous", [w, h])?;
             self.note_pass();
-            let mut pass = encoder.begin_compute_pass(Some("ephekta-atrous"));
-            pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightAtrous)?);
+            let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-atrous"));
+            let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::LightAtrous)?);
             pass.set_bindings(
                 &[
                     dst.texture()
@@ -248,15 +276,19 @@ impl Frame<'_> {
                         .bindless_id(ResourceAccess::Read, 0)
                         .ok_or(Error::MissingBindlessId("visibility"))?,
                 ],
-                &[w, h, 1u32 << iteration],
+                ngpu::api::encoder::PushWords::new([w, h, 1u32 << iteration]),
             );
             pass.declare_uses(&[
-                ResourceUse::texture(dst.texture(), Access::WRITE),
-                ResourceUse::texture(current.texture(), Access::READ | Access::SAMPLED),
-                ResourceUse::texture(vis.texture(), Access::READ | Access::SAMPLED),
+                ResourceUse::texture(dst.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+                ResourceUse::texture(current.texture(), TextureUse::COMPUTE_SAMPLED_READ),
+                ResourceUse::texture(vis.texture(), TextureUse::COMPUTE_SAMPLED_READ),
             ]);
             self.note_dispatch(w.div_ceil(16), h.div_ceil(16), 1);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(
+                crate::gpu::workgroups(w.div_ceil(16))?,
+                crate::gpu::workgroups(h.div_ceil(16))?,
+                crate::gpu::workgroups(1)?,
+            );
             current = dst;
         }
         // Retain the denoised texture itself (and this frame's
@@ -273,22 +305,16 @@ impl Frame<'_> {
 
     pub(crate) fn build_tlas(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
         scene: &lighting::LightingScene,
-    ) -> Result<ngpu::api::AccelerationStructure> {
-        use ngpu::api::{
-            AccelBuild, AccelInstance, BufferFlags, BufferInitDesc, BufferKind, RuntimeFeatures,
-        };
-        if !self
+    ) -> Result<ngpu::api::accel::Tlas<'d, ngpu::api::accel::AccelRecorded>> {
+        use ngpu::api::accel::AccelInstance;
+        use ngpu::api::resource::BufferUsage;
+        let cap = self
             .fx
             .device
-            .runtime()
-            .capabilities()
-            .features
-            .contains(RuntimeFeatures::RAY_QUERY)
-        {
-            return Err(Error::RayQueryUnsupported);
-        }
+            .capability_accel()
+            .ok_or(Error::RayQueryUnsupported)?;
         // Unit quad in the z=0 plane, scaled/rotated per instance.
         let positions: [[f32; 3]; 6] = [
             [-1.0, -1.0, 0.0],
@@ -304,33 +330,54 @@ impl Frame<'_> {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let vertices = self.fx.device.create_buffer_init(&BufferInitDesc {
-            label: Some("ephekta-quad-vertices"),
-            contents: &raw,
-            kind: BufferKind::Scattered,
-            element_stride: Some(12),
-            flags: BufferFlags::ACCEL_INPUT,
-        })?;
-        let blas = self.fx.device.create_blas(2, 6, 12)?;
+        let vertices = crate::gpu::create_buffer_init(
+            &self.fx.device,
+            Some("ephekta-quad-vertices"),
+            &raw,
+            12,
+            BufferUsage::ACCEL_INPUT,
+        )?;
+        let blas = self.fx.device.create_blas(
+            ngpu::api::device::SlotPolicy::Wait,
+            cap,
+            &ngpu::api::accel::BlasDesc {
+                label: Some("ephekta-quad-blas"),
+                max_triangles: std::num::NonZeroU32::MIN.saturating_add(1),
+                max_vertices: std::num::NonZeroU32::MIN.saturating_add(5),
+                vertex_stride: 12,
+            },
+        )?;
         let count = u32::try_from(scene.quads.len()).map_err(|_| Error::InvalidLighting)?;
-        let tlas = self.fx.device.create_tlas(count)?;
-        encoder.build_acceleration_structure(&AccelBuild::Blas {
-            dest: &blas,
-            vertex_buffer: &vertices,
-            vertex_offset: 0,
-            vertex_count: 6,
-            vertex_stride: 12,
-            index_buffer: None,
-            index_offset: 0,
-            index_count: 0,
-        });
-        let instances: Vec<AccelInstance<'_>> = scene
+        let max_instances = std::num::NonZeroU32::new(count).ok_or(Error::InvalidLighting)?;
+        let tlas = self.fx.device.create_tlas(
+            ngpu::api::device::SlotPolicy::Wait,
+            cap,
+            &ngpu::api::accel::TlasDesc {
+                label: Some("ephekta-quad-tlas"),
+                max_instances,
+            },
+        )?;
+        let blas = encoder
+            .build_blas(
+                blas,
+                &ngpu::api::encoder::BlasGeometry {
+                    vertex_buffer: &vertices,
+                    vertex_offset: 0,
+                    vertex_count: 6,
+                    vertex_stride: 12,
+                    index_buffer: None::<&crate::gpu::Buffer<'d>>,
+                    index_offset: 0,
+                    index_count: 0,
+                },
+            )
+            .map_err(|_| Error::InvalidLighting)?;
+        let instances: Result<Vec<AccelInstance<'d, '_>>> = scene
             .quads
             .iter()
             .enumerate()
             .map(|(i, q)| {
                 let (c, s) = (q.rotation.cos(), q.rotation.sin());
-                AccelInstance {
+                Ok(AccelInstance {
                     blas: &blas,
                     transform: [
                         c * q.half_size[0],
@@ -347,15 +394,17 @@ impl Frame<'_> {
                         q.center[2],
                     ],
                     mask: 0xFF,
-                    custom_index: u32::try_from(i).unwrap_or(0),
-                }
+                    custom_index: ngpu::api::accel::InstanceCustomIndex::try_new(
+                        u32::try_from(i).unwrap_or(0),
+                    )
+                    .ok_or(Error::InvalidLighting)?,
+                })
             })
             .collect();
-        encoder.build_acceleration_structure(&AccelBuild::Tlas {
-            dest: &tlas,
-            instances: &instances,
-        });
-        Ok(tlas)
+        let instances = instances?;
+        encoder
+            .build_tlas(tlas, &instances)
+            .map_err(|_| Error::InvalidLighting)
     }
 
     #[must_use]
@@ -367,18 +416,18 @@ impl Frame<'_> {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn encode_temporal(
         &self,
-        encoder: &mut ngpu::api::CommandEncoder,
-        dst: &SharedTexture,
+        encoder: &mut crate::gpu::CommandEncoder<'d>,
+        dst: &SharedTexture<'d>,
         dst_size: [u32; 2],
-        src: &Texture,
-        history: &Texture,
+        src: &Texture<'d>,
+        history: &Texture<'d>,
         mode: u32,
         alpha: f32,
         sharpness: f32,
     ) -> Result<()> {
         self.note_pass();
-        let mut pass = encoder.begin_compute_pass(Some("ephekta-temporal"));
-        pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Temporal)?);
+        let pass = crate::gpu::begin_compute(&mut *encoder, Some("ephekta-temporal"));
+        let mut pass = pass.set_pipeline(&self.fx.pipelines.get(PipelineKind::Temporal)?);
         pass.set_bindings(
             &[
                 dst.texture()
@@ -390,7 +439,7 @@ impl Frame<'_> {
                     .bindless_id(ResourceAccess::Read, 0)
                     .ok_or(Error::MissingBindlessId("temporal history"))?,
             ],
-            &[
+            ngpu::api::encoder::PushWords::new([
                 dst_size[0],
                 dst_size[1],
                 src.width(),
@@ -398,15 +447,19 @@ impl Frame<'_> {
                 mode,
                 alpha.to_bits(),
                 sharpness.to_bits(),
-            ],
+            ]),
         );
         pass.declare_uses(&[
-            ResourceUse::texture(dst.texture(), Access::WRITE),
-            ResourceUse::texture(src, Access::READ | Access::SAMPLED),
-            ResourceUse::texture(history, Access::READ | Access::SAMPLED),
+            ResourceUse::texture(dst.texture(), TextureUse::COMPUTE_STORAGE_WRITE),
+            ResourceUse::texture(src, TextureUse::COMPUTE_SAMPLED_READ),
+            ResourceUse::texture(history, TextureUse::COMPUTE_SAMPLED_READ),
         ]);
         self.note_dispatch(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
-        pass.dispatch_workgroups(dst_size[0].div_ceil(16), dst_size[1].div_ceil(16), 1);
+        pass.dispatch_workgroups(
+            crate::gpu::workgroups(dst_size[0].div_ceil(16))?,
+            crate::gpu::workgroups(dst_size[1].div_ceil(16))?,
+            crate::gpu::workgroups(1)?,
+        );
         Ok(())
     }
 }
